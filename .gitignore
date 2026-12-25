@@ -1,0 +1,6 @@
+build/
+dist/
+out-stylus-tools/
+.DS_Store
+*.o
+*.dSYM/

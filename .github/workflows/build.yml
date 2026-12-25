@@ -1,0 +1,55 @@
+name: Build ShengPenDock (macOS arm64)
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: 'GitHub macOS arm64 runner label'
+        required: false
+        default: 'macos-26'
+
+concurrency:
+  group: build-sheng-pen-dock-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ${{ inputs.runner || 'macos-26' }}
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Run pure C11 header check (-Wpedantic -Wall -Wextra -Werror)
+        run: |
+          set -euo pipefail
+          cat > /tmp/c11_check.c <<'EOF'
+          #include "ShengPenDockCore.h"
+          #include "ShengPenSettingsCore.h"
+          int main(void) { return 0; }
+          EOF
+          xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \
+            -I src /tmp/c11_check.c -lm -o /tmp/c11_check
+          /tmp/c11_check
+
+      - name: Run ASan/UBSan tests, build arm64 bundles, verify signatures & linkage
+        run: |
+          set -euo pipefail
+          bash scripts/build-macos.sh dist
+
+      - name: Upload macOS arm64 artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ShengPenDock-arm64
+          path: |
+            dist/ShengPenDock.app.tar.gz
+            dist/PenEventProbe.app.tar.gz
+            dist/sheng-pen-tools-arm64.tar.gz
+            dist/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 30
