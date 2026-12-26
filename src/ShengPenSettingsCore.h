@@ -401,9 +401,47 @@ typedef struct {
     char     assignments[4][64];
 } ShengPenSysctlBatch;
 
+typedef struct {
+    uint64_t                 latestGen;
+    uint8_t                  hasTarget;
+    ShengPenKernelFeelConfig latestTarget;
+} ShengPenSysctlCoalescer;
+
 // ============================================================================
-// Primitive Helpers
+// Primitive Helpers (UTF-8 Boundary-Safe Copy & Clamping)
 // ============================================================================
+
+static inline size_t sheng_pen_utf8_lead_seq_len(unsigned char c) {
+    if ((c & 0x80u) == 0x00u) return 1u;
+    if ((c & 0xE0u) == 0xC0u) return 2u;
+    if ((c & 0xF0u) == 0xE0u) return 3u;
+    if ((c & 0xF8u) == 0xF0u) return 4u;
+    return 0u;
+}
+
+// Trim raw_len back to a clean UTF-8 codepoint boundary so truncation never
+// leaves a dangling lead byte or partial multi-byte UTF-8 sequence.
+static inline size_t sheng_pen_utf8_trim_len(const char *src, size_t raw_len) {
+    if (!src || raw_len == 0u) return 0u;
+    size_t len = raw_len;
+    size_t back = 0u;
+    while (len > 0u && back < 4u && (((unsigned char)src[len - 1u]) & 0xC0u) == 0x80u) {
+        --len;
+        ++back;
+    }
+    if (len == 0u) return 0u;
+
+    const size_t seq_start   = len - 1u;
+    const size_t seq_present = back + 1u;
+    const size_t expected    = sheng_pen_utf8_lead_seq_len((unsigned char)src[seq_start]);
+    if (expected == 0u || seq_present < expected) {
+        return seq_start;
+    }
+    if (seq_present > expected) {
+        return seq_start + expected;
+    }
+    return raw_len;
+}
 
 static inline void sheng_pen_copy_str(char *dst, size_t dst_cap, const char *src) {
     if (!dst || dst_cap == 0u) return;
@@ -412,8 +450,14 @@ static inline void sheng_pen_copy_str(char *dst, size_t dst_cap, const char *src
         return;
     }
     size_t len = strlen(src);
-    if (len >= dst_cap) len = dst_cap - 1u;
-    memcpy(dst, src, len);
+    if (len >= dst_cap) {
+        len = sheng_pen_utf8_trim_len(src, dst_cap - 1u);
+    } else {
+        len = sheng_pen_utf8_trim_len(src, len);
+    }
+    if (len > 0u) {
+        memcpy(dst, src, len);
+    }
     dst[len] = '\0';
 }
 
@@ -796,7 +840,16 @@ static inline int sheng_pen_store_rename(ShengPenProfileStore *store,
     if (end <= start) return 0;
 
     size_t len = (size_t)(end - start);
-    if (len >= SHENG_PEN_PROFILE_NAME_CAP) len = SHENG_PEN_PROFILE_NAME_CAP - 1u;
+    if (len >= SHENG_PEN_PROFILE_NAME_CAP) {
+        len = SHENG_PEN_PROFILE_NAME_CAP - 1u;
+    }
+    len = sheng_pen_utf8_trim_len(start, len);
+    // Re-trim any trailing ASCII whitespace exposed after UTF-8 boundary trim
+    while (len > 0u && (start[len - 1u] == ' ' || start[len - 1u] == '\t' ||
+                        start[len - 1u] == '\r' || start[len - 1u] == '\n')) {
+        --len;
+    }
+    if (len == 0u) return 0;
     memcpy(store->profiles[idx].name, start, len);
     store->profiles[idx].name[len] = '\0';
     return 1;
@@ -1041,6 +1094,12 @@ static inline int sheng_pen_key_correlator_match_cg_event(ShengPenKeyCorrelator 
     }
     corr->hasHidUp[slot] = 0u;
     return 0;
+}
+
+static inline int sheng_pen_key_correlator_is_slot_intercepted(const ShengPenKeyCorrelator *corr,
+                                                               ShengPenKeySlot slot) {
+    if (!corr || slot <= SHENG_PEN_KEY_NONE || slot >= SHENG_PEN_KEY_SLOTS) return 0;
+    return corr->cgInterceptedActive[slot] ? 1 : 0;
 }
 
 // ============================================================================
@@ -2154,6 +2213,26 @@ static inline void sheng_pen_btn_glide_stop_hold(ShengPenButtonGlide *g,
     if (out) *out = res;
 }
 
+// Direction-matched stop for continuous held glide (L-1): if two buttons are held
+// simultaneously (e.g., Lower then Upper), releasing the first button does NOT
+// stop the second button's active opposite-direction glide.
+static inline void sheng_pen_btn_glide_stop_hold_for_dir(ShengPenButtonGlide *g,
+                                                         int scroll_down,
+                                                         uint64_t now_ms,
+                                                         ShengPenButtonGlideOutput *out) {
+    ShengPenButtonGlideOutput res;
+    memset(&res, 0, sizeof(res));
+    if (!g || !g->active || g->mode != SHENG_GLIDE_MODE_HOLD) {
+        if (out) *out = res;
+        return;
+    }
+    if ((g->scrollDown != 0) != (scroll_down != 0)) {
+        if (out) *out = res;
+        return;
+    }
+    sheng_pen_btn_glide_stop_hold(g, now_ms, out);
+}
+
 static inline void sheng_pen_btn_glide_tick(ShengPenButtonGlide *g,
                                             uint64_t now_ms,
                                             ShengPenButtonGlideOutput *out) {
@@ -2405,6 +2484,46 @@ static inline int32_t sheng_pen_sysctl_preset_index_to_pmax(int index) {
     if (index == 1) return SHENG_PEN_SYSCTL_PMAX_STD;
     if (index == 2) return SHENG_PEN_SYSCTL_PMAX_FIRM;
     return SHENG_PEN_SYSCTL_PMAX_HIGH;
+}
+
+// ============================================================================
+// Serialized Sysctl Diff Coalescer (M-2 Rapid Profile-Switch Convergence)
+// ============================================================================
+
+static inline void sheng_pen_sysctl_coalescer_init(ShengPenSysctlCoalescer *c) {
+    if (!c) return;
+    memset(c, 0, sizeof(*c));
+}
+
+// Record a new target profile kernel-feel request and return its monotonic
+// generation token. Earlier queued tasks whose gen != latestGen skip execution
+// so rapid profile cycling always converges to the final active profile.
+static inline uint64_t sheng_pen_sysctl_coalescer_submit(ShengPenSysctlCoalescer *c,
+                                                         const ShengPenKernelFeelConfig *target) {
+    if (!c || !target) return 0ull;
+    ShengPenKernelFeelConfig clean = *target;
+    sheng_pen_kernel_feel_sanitize(&clean);
+    c->latestGen++;
+    c->latestTarget = clean;
+    c->hasTarget = 1u;
+    return c->latestGen;
+}
+
+// Evaluate a queued sysctl task on the serial worker queue using the freshly
+// read post-write kernel state. Returns 1 if this task is still current (even
+// if out_batch->count == 0 because kernel already matches), or 0 if superseded
+// by a newer request (caller skips subprocesses and stale UI/HUD updates).
+static inline int sheng_pen_sysctl_coalescer_prepare_batch(const ShengPenSysctlCoalescer *c,
+                                                           uint64_t task_gen,
+                                                           const ShengPenKernelFeelConfig *live_current,
+                                                           uint8_t current_valid_mask,
+                                                           ShengPenSysctlBatch *out_batch) {
+    if (out_batch) memset(out_batch, 0, sizeof(*out_batch));
+    if (!c || !c->hasTarget || task_gen == 0ull || task_gen != c->latestGen) {
+        return 0;
+    }
+    sheng_pen_sysctl_build_diff_batch(&c->latestTarget, live_current, current_valid_mask, out_batch);
+    return 1;
 }
 
 #ifdef __cplusplus

@@ -1079,6 +1079,244 @@ static void test_v3_sysctl_allowlist_and_diff_batch() {
     printf("[PASS] test_v3_sysctl_allowlist_and_diff_batch\n");
 }
 
+// ============================================================================
+// Stage-1 Blind-Review Regression Tests (H-1, H-2, M-2, L-1)
+// ============================================================================
+
+static bool isValidUtf8(const char *s) {
+    if (!s) return false;
+    const unsigned char *p = (const unsigned char *)s;
+    while (*p) {
+        if (*p < 0x80u) {
+            ++p;
+        } else if ((*p & 0xE0u) == 0xC0u) {
+            if ((p[1] & 0xC0u) != 0x80u || *p < 0xC2u) return false;
+            p += 2;
+        } else if ((*p & 0xF0u) == 0xE0u) {
+            if ((p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u) return false;
+            if (*p == 0xE0u && p[1] < 0xA0u) return false;
+            if (*p == 0xEDu && p[1] >= 0xA0u) return false;
+            p += 3;
+        } else if ((*p & 0xF8u) == 0xF0u) {
+            if ((p[1] & 0xC0u) != 0x80u || (p[2] & 0xC0u) != 0x80u || (p[3] & 0xC0u) != 0x80u) return false;
+            if (*p == 0xF0u && p[1] < 0x90u) return false;
+            if (*p > 0xF4u || (*p == 0xF4u && p[1] >= 0x90u)) return false;
+            p += 4;
+        } else {
+            return false;
+        }
+    }
+    return true;
+}
+
+static void test_v3_h1_utf8_truncation_safety() {
+    // 1. "A" + 21 Chinese characters (1 + 21*3 = 64 bytes) truncated into 64-byte cap -> 61 valid bytes
+    const char *zh64 = "A"
+        "\xE4\xB8\xAD\xE6\x96\x87\xE6\x83\x85\xE6\x99\xAF\xE6\xA8\xA1\xE5\xBC\x8F\xE6\xB5\x8B"
+        "\xE8\xAF\x95\xE5\x90\x8D\xE7\xA7\xB0\xE4\xB8\xAD\xE6\x96\x87\xE6\x83\x85\xE6\x99\xAF"
+        "\xE6\xA8\xA1\xE5\xBC\x8F\xE6\xB5\x8B\xE8\xAF\x95\xE5\x90\x8D\xE7\xA7\xB0\xE5\xA4\x9A";
+    assert(strlen(zh64) == 64u);
+
+    char buf64[SHENG_PEN_PROFILE_NAME_CAP];
+    sheng_pen_copy_str(buf64, sizeof(buf64), zh64);
+    assert(strlen(buf64) == 61u);
+    assert(isValidUtf8(buf64));
+
+    // 2. "AB" + 21 Chinese chars (65 bytes) -> 62 valid bytes (drops lonely lead byte at index 62)
+    const char *zh65 = "AB"
+        "\xE4\xB8\xAD\xE6\x96\x87\xE6\x83\x85\xE6\x99\xAF\xE6\xA8\xA1\xE5\xBC\x8F\xE6\xB5\x8B"
+        "\xE8\xAF\x95\xE5\x90\x8D\xE7\xA7\xB0\xE4\xB8\xAD\xE6\x96\x87\xE6\x83\x85\xE6\x99\xAF"
+        "\xE6\xA8\xA1\xE5\xBC\x8F\xE6\xB5\x8B\xE8\xAF\x95\xE5\x90\x8D\xE7\xA7\xB0\xE5\xA4\x9A";
+    assert(strlen(zh65) == 65u);
+    sheng_pen_copy_str(buf64, sizeof(buf64), zh65);
+    assert(strlen(buf64) == 62u);
+    assert(isValidUtf8(buf64));
+
+    // 3. Exact 21 Chinese chars (63 bytes) -> preserved completely (63 bytes)
+    const char *zh63 = zh64 + 1;
+    assert(strlen(zh63) == 63u);
+    sheng_pen_copy_str(buf64, sizeof(buf64), zh63);
+    assert(strlen(buf64) == 63u);
+    assert(isValidUtf8(buf64));
+
+    // 4. 4-byte emoji (U+1F58A = F0 9F 96 8A) truncated across every possible cap (2, 3, 4, 5)
+    const char *emoji = "\xF0\x9F\x96\x8A" "Pen";
+    char tiny2[2], tiny3[3], tiny4[4], tiny5[5];
+    sheng_pen_copy_str(tiny2, sizeof(tiny2), emoji); assert(strlen(tiny2) == 0u && isValidUtf8(tiny2));
+    sheng_pen_copy_str(tiny3, sizeof(tiny3), emoji); assert(strlen(tiny3) == 0u && isValidUtf8(tiny3));
+    sheng_pen_copy_str(tiny4, sizeof(tiny4), emoji); assert(strlen(tiny4) == 0u && isValidUtf8(tiny4));
+    sheng_pen_copy_str(tiny5, sizeof(tiny5), emoji); assert(strlen(tiny5) == 4u && isValidUtf8(tiny5));
+
+    // 5. sheng_pen_store_rename with 64-byte & 100-byte Chinese names -> always valid UTF-8!
+    ShengPenProfileStore store;
+    sheng_pen_store_init_default(&store);
+    char cid[SHENG_PEN_PROFILE_ID_CAP];
+    int idx = sheng_pen_store_add_custom(&store, "tablet", nullptr, cid, sizeof(cid));
+    assert(idx >= 0);
+
+    assert(sheng_pen_store_rename(&store, cid, zh64) == 1);
+    assert(strlen(store.profiles[idx].name) == 61u);
+    assert(isValidUtf8(store.profiles[idx].name));
+
+    assert(sheng_pen_store_rename(&store, cid, zh65) == 1);
+    assert(strlen(store.profiles[idx].name) == 62u);
+    assert(isValidUtf8(store.profiles[idx].name));
+
+    // Trailing spaces + overlong Chinese string
+    char padded[128];
+    snprintf(padded, sizeof(padded), "  %s%s  ", zh64, zh63);
+    assert(sheng_pen_store_rename(&store, cid, padded) == 1);
+    assert(strlen(store.profiles[idx].name) <= 63u && strlen(store.profiles[idx].name) > 0u);
+    assert(isValidUtf8(store.profiles[idx].name));
+
+    printf("[PASS] test_v3_h1_utf8_truncation_safety\n");
+}
+
+static void test_v3_h2_0ms_profile_switch_preserves_correlator_and_b21() {
+    // Profile A: Lower (0x4E) has 0ms instant SWITCH_PROFILE_TARGET -> Profile B (long = NONE)
+    // Profile B: Lower (0x4E) has NONE / NONE (unbound in destination profile!)
+    ShengPenProfile profA, profB;
+    sheng_pen_profile_init_tablet(&profA);
+    profA.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_SWITCH_PROFILE_TARGET;
+    sheng_pen_copy_str(profA.keys[SHENG_PEN_KEY_LOWER].shortTargetProfileId,
+                       sizeof(profA.keys[SHENG_PEN_KEY_LOWER].shortTargetProfileId), "drawing");
+    profA.keys[SHENG_PEN_KEY_LOWER].longAction = SHENG_ACT_NONE;
+
+    sheng_pen_profile_init_drawing(&profB);
+    profB.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_NONE;
+    profB.keys[SHENG_PEN_KEY_LOWER].longAction  = SHENG_ACT_NONE;
+
+    ShengPenKeyCorrelator corr;
+    sheng_pen_key_correlator_init(&corr);
+    ShengPenKeyEngine ke;
+    sheng_pen_key_engine_init(&ke);
+    ShengPenKeyEngineOutput kOut;
+
+    // 1. Focus Pen Lower KeyDown arrives in Profile A -> matched & fires 0ms SWITCH_PROFILE_TARGET
+    sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_LOWER, 1, 1000ull);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 1005ull) == 1);
+    assert(sheng_pen_key_correlator_is_slot_intercepted(&corr, SHENG_PEN_KEY_LOWER) == 1);
+    sheng_pen_key_engine_on_down(&ke, &profA, SHENG_PEN_KEY_LOWER, 0, 1005ull, &kOut);
+    assert(kOut.cmd == SHENG_KEY_CMD_FIRE_DISCRETE && kOut.action == SHENG_ACT_SWITCH_PROFILE_TARGET);
+
+    // 2. Profile switches asynchronously at t=1006ms while button is STILL physically held!
+    //    Key engine resets cleanly, while correlator MUST NOT be wiped (H-2 fix).
+    uint8_t cTimers = 0u, sGlide = 0u, sHold = 0u;
+    sheng_pen_key_engine_reset_all(&ke, &cTimers, &sGlide, &sHold);
+    assert(sheng_pen_key_correlator_is_slot_intercepted(&corr, SHENG_PEN_KEY_LOWER) == 1);
+
+    // 3. Held auto-repeat in Profile B (where Lower is NONE!) MUST still be matched & swallowed
+    assert(sheng_pen_key_correlator_is_slot_intercepted(&corr, SHENG_PEN_KEY_LOWER) == 1);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 1, 1400ull) == 1);
+    sheng_pen_key_engine_on_down(&ke, &profB, SHENG_PEN_KEY_LOWER, 1, 1400ull, &kOut);
+    assert(kOut.cmd == SHENG_KEY_CMD_NONE);
+
+    // 4. Physical KeyUp arrives at t=1450ms -> MUST match correlator (so B2-1 r2 baseline resync runs!)
+    //    and clear cgInterceptedActive[LOWER] back to 0!
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 1450ull) == 1);
+    assert(sheng_pen_key_correlator_is_slot_intercepted(&corr, SHENG_PEN_KEY_LOWER) == 0);
+    sheng_pen_key_engine_on_up(&ke, &profB, SHENG_PEN_KEY_LOWER, 1450ull, &kOut);
+    assert(kOut.cmd == SHENG_KEY_CMD_NONE);
+
+    // 5. Subsequent Xiaomi Magnetic Keyboard PageDown (no pen HID report) MUST NOT be hijacked!
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 1500ull) == 0);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 1540ull) == 0);
+
+    printf("[PASS] test_v3_h2_0ms_profile_switch_preserves_correlator_and_b21\n");
+}
+
+static void test_v3_m2_sysctl_coalescer_rapid_switch_convergence() {
+    ShengPenProfile tab, drw, custom;
+    sheng_pen_profile_init_tablet(&tab);   // hover=0, lift=55, tapSlop=90, pmax=4095
+    sheng_pen_profile_init_drawing(&drw);  // hover=1, lift=55, tapSlop=40, pmax=4095
+    sheng_pen_profile_init_tablet(&custom);
+    custom.kernelFeel.hoverMove = 1;
+    custom.kernelFeel.liftDrop  = 30;
+    custom.kernelFeel.tapSlop   = 120;
+    custom.kernelFeel.pmax      = 8191;
+
+    ShengPenSysctlCoalescer coal;
+    sheng_pen_sysctl_coalescer_init(&coal);
+    ShengPenSysctlBatch batch;
+
+    // 1. Rapid tablet -> drawing -> tablet while Switch #1 (drawing) is already in flight:
+    //    Kernel starts at tablet.
+    ShengPenKernelFeelConfig kernelLive = tab.kernelFeel;
+    uint64_t gen1 = sheng_pen_sysctl_coalescer_submit(&coal, &drw.kernelFeel);
+    // Worker #1 begins on serial queue and executes drawing write (kernel becomes drawing)
+    assert(sheng_pen_sysctl_coalescer_prepare_batch(&coal, gen1, &kernelLive, SHENG_PEN_SYSCTL_MASK_ALL, &batch) == 1);
+    assert(batch.count == 2u);
+    assert(strcmp(batch.assignments[0], "kern.unixnu_pen_hover_move=1") == 0);
+    assert(strcmp(batch.assignments[1], "kern.unixnu_pen_tap_slop=40") == 0);
+
+    // While Worker #1 is running sudo -n, user rapidly switches back to tablet!
+    uint64_t gen2 = sheng_pen_sysctl_coalescer_submit(&coal, &tab.kernelFeel);
+    assert(gen2 > gen1 && coal.latestGen == gen2);
+
+    // Worker #1 finishes -> kernel live state is now drawing!
+    kernelLive = drw.kernelFeel;
+
+    // Worker #2 now starts strictly AFTER Worker #1 on serial queue, reads live kernel (drawing!),
+    // computes diff against tablet, and converges kernel back to tablet!
+    assert(sheng_pen_sysctl_coalescer_prepare_batch(&coal, gen2, &kernelLive, SHENG_PEN_SYSCTL_MASK_ALL, &batch) == 1);
+    assert(batch.count == 2u);
+    assert(strcmp(batch.assignments[0], "kern.unixnu_pen_hover_move=0") == 0);
+    assert(strcmp(batch.assignments[1], "kern.unixnu_pen_tap_slop=90") == 0);
+
+    // 2. Rapid 5-hop cycling (g1 -> g2 -> g3 -> g4 -> g5): intermediate superseded gens return 0!
+    uint64_t g1 = sheng_pen_sysctl_coalescer_submit(&coal, &drw.kernelFeel);
+    uint64_t g2 = sheng_pen_sysctl_coalescer_submit(&coal, &tab.kernelFeel);
+    uint64_t g3 = sheng_pen_sysctl_coalescer_submit(&coal, &drw.kernelFeel);
+    uint64_t g4 = sheng_pen_sysctl_coalescer_submit(&coal, &tab.kernelFeel);
+    uint64_t g5 = sheng_pen_sysctl_coalescer_submit(&coal, &custom.kernelFeel);
+
+    assert(sheng_pen_sysctl_coalescer_prepare_batch(&coal, g1, &kernelLive, SHENG_PEN_SYSCTL_MASK_ALL, &batch) == 0);
+    assert(sheng_pen_sysctl_coalescer_prepare_batch(&coal, g2, &kernelLive, SHENG_PEN_SYSCTL_MASK_ALL, &batch) == 0);
+    assert(sheng_pen_sysctl_coalescer_prepare_batch(&coal, g3, &kernelLive, SHENG_PEN_SYSCTL_MASK_ALL, &batch) == 0);
+    assert(sheng_pen_sysctl_coalescer_prepare_batch(&coal, g4, &kernelLive, SHENG_PEN_SYSCTL_MASK_ALL, &batch) == 0);
+    // Only final g5 runs and computes exact diff against live kernel (drawing -> custom)
+    assert(sheng_pen_sysctl_coalescer_prepare_batch(&coal, g5, &kernelLive, SHENG_PEN_SYSCTL_MASK_ALL, &batch) == 1);
+    assert(batch.count == 3u); // lift_drop=30, tap_slop=120, pmax=8191 (hover_move already 1)
+    assert(strcmp(batch.assignments[0], "kern.unixnu_pen_lift_drop=30") == 0);
+    assert(strcmp(batch.assignments[1], "kern.unixnu_pen_tap_slop=120") == 0);
+    assert(strcmp(batch.assignments[2], "kern.unixnu_pen_pmax=8191") == 0);
+
+    printf("[PASS] test_v3_m2_sysctl_coalescer_rapid_switch_convergence\n");
+}
+
+static void test_v3_l1_simultaneous_2button_glide_direction_match() {
+    ShengPenButtonGlide g;
+    sheng_pen_btn_glide_init(&g);
+    ShengPenButtonGlideOutput out;
+
+    // 1. Hold Lower (SCROLL_DOWN) -> starts DOWN glide
+    sheng_pen_btn_glide_start_hold(&g, 1, 1.0, 1000ull, &out);
+    assert(g.active == 1u && g.held == 1u && g.scrollDown == 1);
+
+    // 2. While holding Lower, press Upper (SCROLL_UP) -> smoothly closes DOWN and starts UP glide
+    sheng_pen_btn_glide_start_hold(&g, 0, 1.0, 1040ull, &out);
+    assert(out.emitCancelPrev == 1u && out.prevClosePhase == SHENG_SCROLL_PHASE_ENDED);
+    assert(g.active == 1u && g.held == 1u && g.scrollDown == 0);
+
+    // 3. Release Lower (DOWN) first -> MUST NOT stop Upper's active UP glide!
+    sheng_pen_btn_glide_stop_hold_for_dir(&g, 1, 1080ull, &out);
+    assert(g.active == 1u && g.held == 1u && g.scrollDown == 0);
+
+    // 4. Release Upper (UP) -> stops UP glide smoothly to ENDED (0)
+    sheng_pen_btn_glide_stop_hold_for_dir(&g, 0, 1120ull, &out);
+    assert(g.active == 1u && g.held == 0u);
+    uint64_t t = 1120ull;
+    int ended = 0;
+    for (int i = 0; i < 100 && g.active; ++i) {
+        t += SHENG_PEN_BTN_GLIDE_STEP_MS;
+        sheng_pen_btn_glide_tick(&g, t, &out);
+        if (out.emitScroll && out.scrollPhase == SHENG_SCROLL_PHASE_ENDED) ended++;
+    }
+    assert(ended == 1 && g.active == 0u && g.phaseOpen == 0u);
+
+    printf("[PASS] test_v3_l1_simultaneous_2button_glide_direction_match\n");
+}
+
 int main() {
     test_mac_codec();
     test_kernel_diag_parser();
@@ -1096,6 +1334,10 @@ int main() {
     test_scroll_phases_inertia_b22_and_velocity();
     test_v3_button_scroll_glide_impulse_and_hold();
     test_v3_sysctl_allowlist_and_diff_batch();
-    printf("ALL SHENG PEN DOCK + SETTINGS CORE v3.0.0 TESTS PASSED (16/16)\n");
+    test_v3_h1_utf8_truncation_safety();
+    test_v3_h2_0ms_profile_switch_preserves_correlator_and_b21();
+    test_v3_m2_sysctl_coalescer_rapid_switch_convergence();
+    test_v3_l1_simultaneous_2button_glide_direction_match();
+    printf("ALL SHENG PEN DOCK + SETTINGS CORE v3.0.0 TESTS PASSED (20/20)\n");
     return 0;
 }
