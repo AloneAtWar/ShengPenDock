@@ -6,7 +6,7 @@
 # CLI binaries, and SHA256SUMS.txt.
 set -euo pipefail
 
-DEFAULT_VERSION="2.2.0"
+DEFAULT_VERSION="3.0.0"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR_ARG="${1:-$REPO_ROOT/dist}"

@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Pure C/C++ button remapping, Focus Pen HID key correlation, AXRole/Bundle
-// smart scroll bypass classifier, continuous scroll/momentum phase state
-// machine, sliding-window velocity estimator, post-scroll refractory filter,
-// proximity-leave recovery, double-click tracker, button smooth-scroll glide,
-// Focus key short/long press state machine, and kernel sysctl allowlist
-// sanitizer for ShengPenDock.app v2.2 (Xiaomi Focus Pen 1st-Gen M80p on
+// Pure C11/C++20 Profile-centric configuration store, v2->v3 migration,
+// unified 3-button independent Short/Long Press state machine (6 action slots),
+// Focus Pen 80 ms HID key correlator, Focus key IMU air-mouse suppression
+// classifier, AXRole/Bundle smart drag scroll bypass, continuous scroll &
+// momentum phase state machine, sliding-window velocity estimator, post-scroll
+// refractory filter, proximity-leave recovery, double-click tracker, continuous
+// & impulse button smooth-scroll glide, and allowlisted kernel sysctl diff/batch
+// builder for ShengPenDock.app v3.0.0 (Xiaomi Focus Pen 1st-Gen M80p on
 // UniXNU-sheng macOS 27.3).
 // Zero macOS framework dependencies; exhaustively host-tested under ASan/UBSan.
 #ifndef SHENG_PEN_SETTINGS_CORE_H
@@ -37,10 +39,27 @@ extern "C" {
 // report and the corresponding CGEventTap key event.
 #define SHENG_PEN_KEY_CORRELATE_WINDOW_MS   80ull
 
+// Maximum suppression window (ns) after a 0022:4D80 Mouse HID report when
+// Focus Air-Mouse is disabled (default OFF).
+#define SHENG_PEN_AIR_MOUSE_SUPPRESS_NS     80000000ull
+
+// Profile store constants (v3.0.0)
+#define SHENG_PEN_STORE_VERSION             3u
+#define SHENG_PEN_MAX_PROFILES              12u
+#define SHENG_PEN_PROFILE_ID_CAP            40u
+#define SHENG_PEN_PROFILE_NAME_CAP          64u
+#define SHENG_PEN_PROFILE_ID_TABLET         "tablet"
+#define SHENG_PEN_PROFILE_ID_DRAWING        "drawing"
+
+// Per-profile long-press threshold bounds (ms)
+#define SHENG_PEN_LONG_PRESS_MIN_MS         300u
+#define SHENG_PEN_LONG_PRESS_MAX_MS         800u
+#define SHENG_PEN_LONG_PRESS_DEFAULT_MS     420u
+
 // Scroll engine tuning bounds & inertia physics constants
 #define SHENG_PEN_SENSITIVITY_MIN           0.5
 #define SHENG_PEN_SENSITIVITY_MAX           3.0
-#define SHENG_PEN_SENSITIVITY_DEFAULT       1.2
+#define SHENG_PEN_SENSITIVITY_DEFAULT       1.0
 
 #define SHENG_PEN_DRAG_THRESHOLD_MIN        3.0
 #define SHENG_PEN_DRAG_THRESHOLD_MAX        24.0
@@ -71,23 +90,36 @@ extern "C" {
 #define SHENG_PEN_BTN_GLIDE_TOTAL_PT        360.0
 #define SHENG_PEN_BTN_GLIDE_DURATION_MS     144ull
 #define SHENG_PEN_BTN_GLIDE_STEP_MS         8ull
-
-// Focus key (0x6E) short-vs-long press threshold (ms)
-#define SHENG_PEN_LONG_PRESS_MS             450ull
+#define SHENG_PEN_BTN_HOLD_INITIAL_STEP_PT  12
+#define SHENG_PEN_BTN_HOLD_MIN_VEL_PTS      1100.0
+#define SHENG_PEN_BTN_HOLD_MAX_VEL_PTS      2100.0
+#define SHENG_PEN_BTN_HOLD_RAMP_MS          90.0
+#define SHENG_PEN_BTN_HOLD_RELEASE_DECAY    16.0
+#define SHENG_PEN_BTN_HOLD_STOP_VEL_PTS     45.0
 
 // Live kernel feel sysctl parameter bounds (kern.unixnu_pen_*)
+// Aligned with UniXNU-sheng BootDiagExport.c (LOW-3: lift_drop max = 90)
 #define SHENG_PEN_SYSCTL_HOVER_MOVE_MIN     0
 #define SHENG_PEN_SYSCTL_HOVER_MOVE_MAX     1
 #define SHENG_PEN_SYSCTL_LIFT_DROP_MIN      0
-#define SHENG_PEN_SYSCTL_LIFT_DROP_MAX      100
-#define SHENG_PEN_SYSCTL_LIFT_DROP_ON       55
+#define SHENG_PEN_SYSCTL_LIFT_DROP_MAX      90
+#define SHENG_PEN_SYSCTL_LIFT_DROP_DEFAULT  55
 #define SHENG_PEN_SYSCTL_TAP_SLOP_MIN       0
-#define SHENG_PEN_SYSCTL_TAP_SLOP_MAX       200
+#define SHENG_PEN_SYSCTL_TAP_SLOP_MAX       300
+#define SHENG_PEN_SYSCTL_TAP_SLOP_TABLET    90
+#define SHENG_PEN_SYSCTL_TAP_SLOP_DRAWING   40
 #define SHENG_PEN_SYSCTL_PMAX_MIN           1024
-#define SHENG_PEN_SYSCTL_PMAX_MAX           8191
+#define SHENG_PEN_SYSCTL_PMAX_MAX           16383
 #define SHENG_PEN_SYSCTL_PMAX_SOFT          3000
 #define SHENG_PEN_SYSCTL_PMAX_STD           4095
 #define SHENG_PEN_SYSCTL_PMAX_FIRM          6000
+#define SHENG_PEN_SYSCTL_PMAX_HIGH          8191
+
+#define SHENG_PEN_SYSCTL_MASK_HOVER_MOVE    (1u << 0)
+#define SHENG_PEN_SYSCTL_MASK_LIFT_DROP     (1u << 1)
+#define SHENG_PEN_SYSCTL_MASK_TAP_SLOP      (1u << 2)
+#define SHENG_PEN_SYSCTL_MASK_PMAX          (1u << 3)
+#define SHENG_PEN_SYSCTL_MASK_ALL           0x0Fu
 
 #define SHENG_PEN_BYPASS_BUNDLES_CAP        1024u
 
@@ -105,32 +137,46 @@ typedef enum {
     SHENG_PEN_KEY_SLOTS = 4
 } ShengPenKeySlot;
 
+// Unified v3.0.0 selectable actions (available for every short/long slot)
 typedef enum {
-    SHENG_BTN_NATIVE           = 0,  // Pass through original key unchanged
-    SHENG_BTN_RIGHT_CLICK      = 1,  // Secondary click at cursor
-    SHENG_BTN_MIDDLE_CLICK     = 2,  // Middle click at cursor
-    SHENG_BTN_UNDO             = 3,  // Cmd+Z
-    SHENG_BTN_REDO             = 4,  // Shift+Cmd+Z
-    SHENG_BTN_SCREENSHOT       = 5,  // Shift+Cmd+4
-    SHENG_BTN_BROWSER_BACK     = 6,  // Cmd+[
-    SHENG_BTN_BROWSER_FORWARD  = 7,  // Cmd+]
-    SHENG_BTN_SMOOTH_PAGE_DOWN = 8,  // Smooth half-page scroll down
-    SHENG_BTN_SMOOTH_PAGE_UP   = 9,  // Smooth half-page scroll up
-    SHENG_BTN_HOLD_SCROLL      = 10, // Hold key + move/drag pen to scroll anywhere
-    SHENG_BTN_DISABLED         = 11, // Suppress accidental press
-    SHENG_BTN_SCROLL_DOWN      = 12, // Smooth continuous scroll down (~360 pt / ~144 ms)
-    SHENG_BTN_SCROLL_UP        = 13, // Smooth continuous scroll up (~360 pt / ~144 ms)
-    SHENG_BTN_FOCUS_SMART      = 14, // Short press: toggle Tablet/Drawing mode; Long press: Screenshot
-    SHENG_BTN_ACTION_COUNT     = 15
-} ShengPenButtonAction;
+    SHENG_ACT_NONE                  = 0,  // 无
+    SHENG_ACT_SWITCH_PROFILE_NEXT   = 1,  // 切换情景模式（循环）
+    SHENG_ACT_SWITCH_PROFILE_TARGET = 2,  // 切换到指定情景模式
+    SHENG_ACT_SCROLL_DOWN           = 3,  // 平滑向下滚动
+    SHENG_ACT_SCROLL_UP             = 4,  // 平滑向上滚动
+    SHENG_ACT_UNDO                  = 5,  // 撤销 Cmd+Z
+    SHENG_ACT_REDO                  = 6,  // 重做 Shift+Cmd+Z
+    SHENG_ACT_SCREENSHOT            = 7,  // 区域截屏 Shift+Cmd+4
+    SHENG_ACT_SCREENSHOT_FULL       = 8,  // 全屏截屏 Shift+Cmd+3
+    SHENG_ACT_PAGE_DOWN             = 9,  // 下一页 PageDown
+    SHENG_ACT_PAGE_UP               = 10, // 上一页 PageUp
+    SHENG_ACT_RIGHT_CLICK           = 11, // 鼠标右键
+    SHENG_ACT_COPY                  = 12, // 复制 Cmd+C
+    SHENG_ACT_PASTE                 = 13, // 粘贴 Cmd+V
+    SHENG_ACT_SPACE                 = 14, // 空格 / 播放暂停
+    SHENG_ACT_ESCAPE                = 15, // Esc 退出
+    SHENG_ACT_HOLD_SCROLL           = 16, // 按住触发笔触滚动
+    SHENG_ACT_COUNT                 = 17
+} ShengPenAction;
 
-#define SHENG_BTN_COUNT SHENG_BTN_ACTION_COUNT
-
+// Legacy v2.2.0 action enum values preserved solely for one-time migration
 typedef enum {
-    SHENG_FOCUS_ACT_NONE        = 0,
-    SHENG_FOCUS_ACT_TOGGLE_MODE = 1,
-    SHENG_FOCUS_ACT_SCREENSHOT  = 2
-} ShengPenFocusAction;
+    SHENG_V2_BTN_NATIVE           = 0,
+    SHENG_V2_BTN_RIGHT_CLICK      = 1,
+    SHENG_V2_BTN_MIDDLE_CLICK     = 2,
+    SHENG_V2_BTN_UNDO             = 3,
+    SHENG_V2_BTN_REDO             = 4,
+    SHENG_V2_BTN_SCREENSHOT       = 5,
+    SHENG_V2_BTN_BROWSER_BACK     = 6,
+    SHENG_V2_BTN_BROWSER_FORWARD  = 7,
+    SHENG_V2_BTN_SMOOTH_PAGE_DOWN = 8,
+    SHENG_V2_BTN_SMOOTH_PAGE_UP   = 9,
+    SHENG_V2_BTN_HOLD_SCROLL      = 10,
+    SHENG_V2_BTN_DISABLED         = 11,
+    SHENG_V2_BTN_SCROLL_DOWN      = 12,
+    SHENG_V2_BTN_SCROLL_UP        = 13,
+    SHENG_V2_BTN_FOCUS_SMART      = 14
+} ShengPenLegacyV2Action;
 
 typedef enum {
     SHENG_SYSCTL_NONE       = 0,
@@ -141,16 +187,10 @@ typedef enum {
 } ShengPenKernelSysctlId;
 
 typedef enum {
-    SHENG_SCROLL_OFF          = 0, // Native desktop mode (zero drag intervention)
-    SHENG_SCROLL_HOLD_BUTTON  = 1, // Zero-false-positive hold-button global scroll
-    SHENG_SCROLL_SMART_GLOBAL = 2  // iPad-like smart global stylus scroll
+    SHENG_PEN_SCROLL_OFF         = 0, // Native pressure/tilt passthrough
+    SHENG_PEN_SCROLL_HOLD_BUTTON = 1, // Zero-false-positive hold-button scroll
+    SHENG_PEN_SCROLL_TOUCH_DRAG  = 2  // Smart global stylus drag smooth scroll
 } ShengPenScrollMode;
-
-typedef enum {
-    SHENG_PRESET_DEFAULT       = 0,
-    SHENG_PRESET_TABLET_BROWSE = 1,
-    SHENG_PRESET_CREATIVE      = 2
-} ShengPenPreset;
 
 typedef enum {
     SHENG_DRAG_PASSTHROUGH  = 0,
@@ -182,16 +222,54 @@ typedef enum {
 } ShengPenMomentumPhase;
 
 typedef struct {
-    ShengPenScrollMode   scrollMode;
-    uint8_t              naturalScroll;
-    uint8_t              inertiaEnabled;
-    double               scrollSensitivity;
-    double               dragThresholdPx;
-    ShengPenButtonAction lowerKeyAction;
-    ShengPenButtonAction upperKeyAction;
-    ShengPenButtonAction focusKeyAction;
-    char                 bypassBundles[SHENG_PEN_BYPASS_BUNDLES_CAP];
-} ShengPenUserConfig;
+    ShengPenAction shortAction;
+    char           shortTargetProfileId[SHENG_PEN_PROFILE_ID_CAP];
+    ShengPenAction longAction;
+    char           longTargetProfileId[SHENG_PEN_PROFILE_ID_CAP];
+} ShengPenKeyBinding;
+
+typedef struct {
+    uint8_t syncEnabled;
+    int32_t hoverMove;  // 0..1
+    int32_t liftDrop;   // 0..90
+    int32_t tapSlop;    // 0..300
+    int32_t pmax;       // 1024..16383
+} ShengPenKernelFeelConfig;
+
+typedef struct {
+    char                     id[SHENG_PEN_PROFILE_ID_CAP];
+    char                     name[SHENG_PEN_PROFILE_NAME_CAP];
+    uint8_t                  builtin;
+    uint32_t                 longPressMs; // 300..800, default 420
+    ShengPenKeyBinding       keys[SHENG_PEN_KEY_SLOTS];
+    ShengPenScrollMode       scrollMode;
+    uint8_t                  naturalScroll;
+    uint8_t                  momentumEnabled;
+    double                   scrollSpeed;
+    double                   dragThresholdPx;
+    char                     bypassBundles[SHENG_PEN_BYPASS_BUNDLES_CAP];
+    ShengPenKernelFeelConfig kernelFeel;
+} ShengPenProfile;
+
+typedef struct {
+    uint32_t        version;
+    uint32_t        count;
+    char            activeProfileId[SHENG_PEN_PROFILE_ID_CAP];
+    uint8_t         enableFocusAirMouse; // default 0 (OFF -> suppress air-mouse drift)
+    ShengPenProfile profiles[SHENG_PEN_MAX_PROFILES];
+} ShengPenProfileStore;
+
+typedef struct {
+    int    scrollMode;
+    int    naturalScroll;
+    int    inertiaEnabled;
+    double scrollSensitivity;
+    double dragThresholdPx;
+    int    lowerKeyAction;
+    int    upperKeyAction;
+    int    focusKeyAction;
+    char   bypassBundles[SHENG_PEN_BYPASS_BUNDLES_CAP];
+} ShengPenLegacyV2Config;
 
 typedef struct {
     uint8_t  hidPressed[SHENG_PEN_KEY_SLOTS];
@@ -202,6 +280,40 @@ typedef struct {
     uint64_t lastHidUpMs[SHENG_PEN_KEY_SLOTS];
     uint8_t  cgInterceptedActive[SHENG_PEN_KEY_SLOTS];
 } ShengPenKeyCorrelator;
+
+typedef enum {
+    SHENG_KEY_CMD_NONE               = 0,
+    SHENG_KEY_CMD_FIRE_DISCRETE      = 1,
+    SHENG_KEY_CMD_START_GLIDE_HOLD   = 2,
+    SHENG_KEY_CMD_STOP_GLIDE_HOLD    = 3,
+    SHENG_KEY_CMD_FIRE_GLIDE_IMPULSE = 4,
+    SHENG_KEY_CMD_START_HOLD_SCROLL  = 5,
+    SHENG_KEY_CMD_STOP_HOLD_SCROLL   = 6
+} ShengPenKeyCommandType;
+
+typedef struct {
+    uint8_t                startTimer;
+    uint8_t                cancelTimer;
+    uint64_t               timerGeneration;
+    uint32_t               timerDelayMs;
+    ShengPenKeyCommandType cmd;
+    ShengPenAction         action;
+    char                   targetProfileId[SHENG_PEN_PROFILE_ID_CAP];
+} ShengPenKeyEngineOutput;
+
+typedef struct {
+    uint8_t        active;
+    uint8_t        longFired;
+    uint8_t        instantFired;
+    uint8_t        continuousActive;
+    uint64_t       downMs;
+    uint64_t       generation;
+    ShengPenAction activeContinuousAction;
+} ShengPenKeySlotState;
+
+typedef struct {
+    ShengPenKeySlotState slots[SHENG_PEN_KEY_SLOTS];
+} ShengPenKeyEngine;
 
 typedef struct {
     uint64_t tsMs;
@@ -253,13 +365,25 @@ typedef struct {
     int32_t  clickCount;
 } ShengPenClickTracker;
 
+typedef enum {
+    SHENG_GLIDE_MODE_IMPULSE = 0,
+    SHENG_GLIDE_MODE_HOLD    = 1
+} ShengPenGlideMode;
+
 typedef struct {
-    uint8_t  active;
-    uint8_t  phaseOpen;
-    uint64_t startMs;
-    uint64_t durationMs;
-    int32_t  targetDy;
-    int32_t  emittedDy;
+    uint8_t           active;
+    uint8_t           phaseOpen;
+    uint8_t           held;
+    ShengPenGlideMode mode;
+    int               scrollDown;
+    double            scrollSpeed;
+    uint64_t          startMs;
+    uint64_t          lastTickMs;
+    uint64_t          durationMs;
+    int32_t           targetDy;
+    int32_t           emittedDy;
+    double            accumDy;
+    double            holdVel;
 } ShengPenButtonGlide;
 
 typedef struct {
@@ -273,21 +397,12 @@ typedef struct {
 } ShengPenButtonGlideOutput;
 
 typedef struct {
-    uint8_t  active;
-    uint8_t  longFired;
-    uint64_t downMs;
-    uint64_t generation;
-} ShengPenFocusPress;
-
-typedef struct {
-    uint8_t             startTimer;
-    uint8_t             cancelTimer;
-    uint64_t            timerGeneration;
-    ShengPenFocusAction action;
-} ShengPenFocusPressOutput;
+    uint32_t count;
+    char     assignments[4][64];
+} ShengPenSysctlBatch;
 
 // ============================================================================
-// Configuration Helpers
+// Primitive Helpers
 // ============================================================================
 
 static inline void sheng_pen_copy_str(char *dst, size_t dst_cap, const char *src) {
@@ -302,18 +417,6 @@ static inline void sheng_pen_copy_str(char *dst, size_t dst_cap, const char *src
     dst[len] = '\0';
 }
 
-static inline ShengPenButtonAction sheng_pen_sanitize_action(int raw) {
-    if (raw < 0 || raw >= (int)SHENG_BTN_ACTION_COUNT) return SHENG_BTN_NATIVE;
-    return (ShengPenButtonAction)raw;
-}
-
-static inline ShengPenScrollMode sheng_pen_sanitize_scroll_mode(int raw) {
-    if (raw < (int)SHENG_SCROLL_OFF || raw > (int)SHENG_SCROLL_SMART_GLOBAL) {
-        return SHENG_SCROLL_OFF;
-    }
-    return (ShengPenScrollMode)raw;
-}
-
 static inline double sheng_pen_clamp_d(double v, double lo, double hi) {
     if (v != v) return lo; // NaN guard
     if (v < lo) return lo;
@@ -321,122 +424,536 @@ static inline double sheng_pen_clamp_d(double v, double lo, double hi) {
     return v;
 }
 
-static inline void sheng_pen_config_sanitize(ShengPenUserConfig *cfg) {
-    if (!cfg) return;
-    cfg->scrollMode = sheng_pen_sanitize_scroll_mode((int)cfg->scrollMode);
-    cfg->naturalScroll = cfg->naturalScroll ? 1u : 0u;
-    cfg->inertiaEnabled = cfg->inertiaEnabled ? 1u : 0u;
-    cfg->scrollSensitivity = sheng_pen_clamp_d(
-        cfg->scrollSensitivity, SHENG_PEN_SENSITIVITY_MIN, SHENG_PEN_SENSITIVITY_MAX);
-    cfg->dragThresholdPx = sheng_pen_clamp_d(
-        cfg->dragThresholdPx, SHENG_PEN_DRAG_THRESHOLD_MIN, SHENG_PEN_DRAG_THRESHOLD_MAX);
-    cfg->lowerKeyAction = sheng_pen_sanitize_action((int)cfg->lowerKeyAction);
-    cfg->upperKeyAction = sheng_pen_sanitize_action((int)cfg->upperKeyAction);
-    cfg->focusKeyAction = sheng_pen_sanitize_action((int)cfg->focusKeyAction);
-    cfg->bypassBundles[SHENG_PEN_BYPASS_BUNDLES_CAP - 1u] = '\0';
+static inline int32_t sheng_pen_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
 }
 
-static inline void sheng_pen_config_init_default(ShengPenUserConfig *cfg) {
-    if (!cfg) return;
-    memset(cfg, 0, sizeof(*cfg));
-    cfg->scrollMode = SHENG_SCROLL_OFF;
-    cfg->naturalScroll = 1u;
-    cfg->inertiaEnabled = 1u;
-    cfg->scrollSensitivity = SHENG_PEN_SENSITIVITY_DEFAULT;
-    cfg->dragThresholdPx = SHENG_PEN_DRAG_THRESHOLD_DEFAULT;
-    cfg->lowerKeyAction = SHENG_BTN_NATIVE;
-    cfg->upperKeyAction = SHENG_BTN_NATIVE;
-    cfg->focusKeyAction = SHENG_BTN_NATIVE;
-    sheng_pen_copy_str(cfg->bypassBundles, sizeof(cfg->bypassBundles),
-                       SHENG_PEN_DEFAULT_BYPASS_BUNDLES);
+static inline uint32_t sheng_pen_clamp_u32(uint32_t v, uint32_t lo, uint32_t hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
 }
 
-static inline void sheng_pen_preset_tablet(ShengPenUserConfig *cfg) {
-    if (!cfg) return;
-    cfg->scrollMode = SHENG_SCROLL_SMART_GLOBAL;
-    cfg->naturalScroll = 1u;
-    cfg->inertiaEnabled = 1u;
-    cfg->scrollSensitivity = SHENG_PEN_SENSITIVITY_DEFAULT;
-    cfg->dragThresholdPx = SHENG_PEN_DRAG_THRESHOLD_DEFAULT;
-    cfg->lowerKeyAction = SHENG_BTN_SCROLL_DOWN;
-    cfg->upperKeyAction = SHENG_BTN_SCROLL_UP;
-    cfg->focusKeyAction = SHENG_BTN_FOCUS_SMART;
-    sheng_pen_config_sanitize(cfg);
+static inline ShengPenAction sheng_pen_sanitize_action(int raw) {
+    if (raw < 0 || raw >= (int)SHENG_ACT_COUNT) return SHENG_ACT_NONE;
+    return (ShengPenAction)raw;
 }
 
-static inline void sheng_pen_preset_drawing(ShengPenUserConfig *cfg) {
-    if (!cfg) return;
-    cfg->scrollMode = SHENG_SCROLL_OFF;
-    cfg->naturalScroll = 1u;
-    cfg->inertiaEnabled = 1u;
-    cfg->scrollSensitivity = SHENG_PEN_SENSITIVITY_DEFAULT;
-    cfg->dragThresholdPx = SHENG_PEN_DRAG_THRESHOLD_DEFAULT;
-    cfg->lowerKeyAction = SHENG_BTN_UNDO;
-    cfg->upperKeyAction = SHENG_BTN_REDO;
-    cfg->focusKeyAction = SHENG_BTN_FOCUS_SMART;
-    sheng_pen_config_sanitize(cfg);
+static inline ShengPenScrollMode sheng_pen_sanitize_scroll_mode(int raw) {
+    if (raw < (int)SHENG_PEN_SCROLL_OFF || raw > (int)SHENG_PEN_SCROLL_TOUCH_DRAG) {
+        return SHENG_PEN_SCROLL_OFF;
+    }
+    return (ShengPenScrollMode)raw;
 }
 
-static inline int sheng_pen_config_is_drawing_mode(const ShengPenUserConfig *cfg) {
-    if (!cfg) return 0;
-    return (cfg->scrollMode == SHENG_SCROLL_OFF &&
-            cfg->lowerKeyAction == SHENG_BTN_UNDO) ? 1 : 0;
+static inline int sheng_pen_action_is_scroll_glide(ShengPenAction act) {
+    return (act == SHENG_ACT_SCROLL_DOWN || act == SHENG_ACT_SCROLL_UP) ? 1 : 0;
 }
 
-// Toggle between Tablet Browse and Drawing presets.
-// Returns 1 if the resulting active mode is Tablet, 0 if Drawing.
-static inline int sheng_pen_config_toggle_tablet_drawing(ShengPenUserConfig *cfg) {
-    if (!cfg) return 0;
-    if (sheng_pen_config_is_drawing_mode(cfg)) {
-        sheng_pen_preset_tablet(cfg);
+static inline int sheng_pen_key_binding_is_active(const ShengPenKeyBinding *b) {
+    if (!b) return 0;
+    return (b->shortAction != SHENG_ACT_NONE || b->longAction != SHENG_ACT_NONE) ? 1 : 0;
+}
+
+// ============================================================================
+// Profile & Profile Store (v3.0.0 First-Class Model)
+// ============================================================================
+
+static inline void sheng_pen_kernel_feel_sanitize(ShengPenKernelFeelConfig *kf) {
+    if (!kf) return;
+    kf->syncEnabled = kf->syncEnabled ? 1u : 0u;
+    kf->hoverMove   = sheng_pen_clamp_i32(kf->hoverMove, SHENG_PEN_SYSCTL_HOVER_MOVE_MIN, SHENG_PEN_SYSCTL_HOVER_MOVE_MAX);
+    kf->liftDrop    = sheng_pen_clamp_i32(kf->liftDrop,  SHENG_PEN_SYSCTL_LIFT_DROP_MIN,  SHENG_PEN_SYSCTL_LIFT_DROP_MAX);
+    kf->tapSlop     = sheng_pen_clamp_i32(kf->tapSlop,   SHENG_PEN_SYSCTL_TAP_SLOP_MIN,   SHENG_PEN_SYSCTL_TAP_SLOP_MAX);
+    kf->pmax        = sheng_pen_clamp_i32(kf->pmax,      SHENG_PEN_SYSCTL_PMAX_MIN,       SHENG_PEN_SYSCTL_PMAX_MAX);
+}
+
+static inline void sheng_pen_profile_sanitize(ShengPenProfile *p) {
+    if (!p) return;
+    p->id[SHENG_PEN_PROFILE_ID_CAP - 1u] = '\0';
+    p->name[SHENG_PEN_PROFILE_NAME_CAP - 1u] = '\0';
+    p->builtin = p->builtin ? 1u : 0u;
+    p->longPressMs = sheng_pen_clamp_u32(
+        p->longPressMs, SHENG_PEN_LONG_PRESS_MIN_MS, SHENG_PEN_LONG_PRESS_MAX_MS);
+    for (int s = 0; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+        p->keys[s].shortAction = sheng_pen_sanitize_action((int)p->keys[s].shortAction);
+        p->keys[s].longAction  = sheng_pen_sanitize_action((int)p->keys[s].longAction);
+        p->keys[s].shortTargetProfileId[SHENG_PEN_PROFILE_ID_CAP - 1u] = '\0';
+        p->keys[s].longTargetProfileId[SHENG_PEN_PROFILE_ID_CAP - 1u] = '\0';
+    }
+    p->scrollMode = sheng_pen_sanitize_scroll_mode((int)p->scrollMode);
+    p->naturalScroll = p->naturalScroll ? 1u : 0u;
+    p->momentumEnabled = p->momentumEnabled ? 1u : 0u;
+    p->scrollSpeed = sheng_pen_clamp_d(
+        p->scrollSpeed, SHENG_PEN_SENSITIVITY_MIN, SHENG_PEN_SENSITIVITY_MAX);
+    p->dragThresholdPx = sheng_pen_clamp_d(
+        p->dragThresholdPx, SHENG_PEN_DRAG_THRESHOLD_MIN, SHENG_PEN_DRAG_THRESHOLD_MAX);
+    p->bypassBundles[SHENG_PEN_BYPASS_BUNDLES_CAP - 1u] = '\0';
+    sheng_pen_kernel_feel_sanitize(&p->kernelFeel);
+}
+
+static inline void sheng_pen_profile_init_tablet(ShengPenProfile *p) {
+    if (!p) return;
+    memset(p, 0, sizeof(*p));
+    sheng_pen_copy_str(p->id, sizeof(p->id), SHENG_PEN_PROFILE_ID_TABLET);
+    sheng_pen_copy_str(p->name, sizeof(p->name), "\xE5\xB9\xB3\xE6\x9D\xBF\xE6\xA8\xA1\xE5\xBC\x8F"); // 平板模式
+    p->builtin = 1u;
+    p->longPressMs = SHENG_PEN_LONG_PRESS_DEFAULT_MS;
+
+    p->keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_SCROLL_DOWN;
+    p->keys[SHENG_PEN_KEY_LOWER].longAction  = SHENG_ACT_NONE;
+    p->keys[SHENG_PEN_KEY_UPPER].shortAction = SHENG_ACT_SCROLL_UP;
+    p->keys[SHENG_PEN_KEY_UPPER].longAction  = SHENG_ACT_NONE;
+    p->keys[SHENG_PEN_KEY_FOCUS].shortAction = SHENG_ACT_SWITCH_PROFILE_NEXT;
+    p->keys[SHENG_PEN_KEY_FOCUS].longAction  = SHENG_ACT_SCREENSHOT;
+
+    p->scrollMode = SHENG_PEN_SCROLL_TOUCH_DRAG;
+    p->naturalScroll = 1u;
+    p->momentumEnabled = 1u;
+    p->scrollSpeed = SHENG_PEN_SENSITIVITY_DEFAULT;
+    p->dragThresholdPx = SHENG_PEN_DRAG_THRESHOLD_DEFAULT;
+    sheng_pen_copy_str(p->bypassBundles, sizeof(p->bypassBundles), SHENG_PEN_DEFAULT_BYPASS_BUNDLES);
+
+    p->kernelFeel.syncEnabled = 1u;
+    p->kernelFeel.hoverMove   = 0;
+    p->kernelFeel.liftDrop    = SHENG_PEN_SYSCTL_LIFT_DROP_DEFAULT;
+    p->kernelFeel.tapSlop     = SHENG_PEN_SYSCTL_TAP_SLOP_TABLET;
+    p->kernelFeel.pmax        = SHENG_PEN_SYSCTL_PMAX_STD;
+    sheng_pen_profile_sanitize(p);
+}
+
+static inline void sheng_pen_profile_init_drawing(ShengPenProfile *p) {
+    if (!p) return;
+    memset(p, 0, sizeof(*p));
+    sheng_pen_copy_str(p->id, sizeof(p->id), SHENG_PEN_PROFILE_ID_DRAWING);
+    sheng_pen_copy_str(p->name, sizeof(p->name), "\xE7\xBB\x98\xE5\x9B\xBE\xE6\xA8\xA1\xE5\xBC\x8F"); // 绘图模式
+    p->builtin = 1u;
+    p->longPressMs = SHENG_PEN_LONG_PRESS_DEFAULT_MS;
+
+    p->keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_UNDO;
+    p->keys[SHENG_PEN_KEY_LOWER].longAction  = SHENG_ACT_NONE;
+    p->keys[SHENG_PEN_KEY_UPPER].shortAction = SHENG_ACT_REDO;
+    p->keys[SHENG_PEN_KEY_UPPER].longAction  = SHENG_ACT_NONE;
+    p->keys[SHENG_PEN_KEY_FOCUS].shortAction = SHENG_ACT_SWITCH_PROFILE_NEXT;
+    p->keys[SHENG_PEN_KEY_FOCUS].longAction  = SHENG_ACT_SCREENSHOT;
+
+    p->scrollMode = SHENG_PEN_SCROLL_OFF;
+    p->naturalScroll = 1u;
+    p->momentumEnabled = 1u;
+    p->scrollSpeed = SHENG_PEN_SENSITIVITY_DEFAULT;
+    p->dragThresholdPx = SHENG_PEN_DRAG_THRESHOLD_DEFAULT;
+    sheng_pen_copy_str(p->bypassBundles, sizeof(p->bypassBundles), SHENG_PEN_DEFAULT_BYPASS_BUNDLES);
+
+    p->kernelFeel.syncEnabled = 1u;
+    p->kernelFeel.hoverMove   = 1;
+    p->kernelFeel.liftDrop    = SHENG_PEN_SYSCTL_LIFT_DROP_DEFAULT;
+    p->kernelFeel.tapSlop     = SHENG_PEN_SYSCTL_TAP_SLOP_DRAWING;
+    p->kernelFeel.pmax        = SHENG_PEN_SYSCTL_PMAX_STD;
+    sheng_pen_profile_sanitize(p);
+}
+
+static inline int sheng_pen_profile_has_hold_scroll_button(const ShengPenProfile *p) {
+    if (!p) return 0;
+    for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+        if (p->keys[s].shortAction == SHENG_ACT_HOLD_SCROLL ||
+            p->keys[s].longAction  == SHENG_ACT_HOLD_SCROLL) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static inline int sheng_pen_profile_needs_event_tap(const ShengPenProfile *p) {
+    if (!p) return 0;
+    if (p->scrollMode != SHENG_PEN_SCROLL_OFF) return 1;
+    for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+        if (sheng_pen_key_binding_is_active(&p->keys[s])) return 1;
+    }
+    return 0;
+}
+
+static inline int sheng_pen_store_find_index(const ShengPenProfileStore *store, const char *id) {
+    if (!store || !id || !id[0]) return -1;
+    const uint32_t n = (store->count <= SHENG_PEN_MAX_PROFILES) ? store->count : SHENG_PEN_MAX_PROFILES;
+    for (uint32_t i = 0u; i < n; ++i) {
+        if (strcmp(store->profiles[i].id, id) == 0) return (int)i;
+    }
+    return -1;
+}
+
+static inline void sheng_pen_store_sanitize(ShengPenProfileStore *store) {
+    if (!store) return;
+    store->version = SHENG_PEN_STORE_VERSION;
+    store->enableFocusAirMouse = store->enableFocusAirMouse ? 1u : 0u;
+    store->activeProfileId[SHENG_PEN_PROFILE_ID_CAP - 1u] = '\0';
+
+    if (store->count > SHENG_PEN_MAX_PROFILES) {
+        store->count = SHENG_PEN_MAX_PROFILES;
+    }
+
+    // Deduplicate & sanitize existing entries
+    uint32_t write_idx = 0u;
+    for (uint32_t i = 0u; i < store->count; ++i) {
+        ShengPenProfile tmp = store->profiles[i];
+        sheng_pen_profile_sanitize(&tmp);
+        if (!tmp.id[0]) continue;
+        int dup = 0;
+        for (uint32_t j = 0u; j < write_idx; ++j) {
+            if (strcmp(store->profiles[j].id, tmp.id) == 0) {
+                dup = 1;
+                break;
+            }
+        }
+        if (dup) continue;
+        if (strcmp(tmp.id, SHENG_PEN_PROFILE_ID_TABLET) == 0 ||
+            strcmp(tmp.id, SHENG_PEN_PROFILE_ID_DRAWING) == 0) {
+            tmp.builtin = 1u;
+        } else {
+            tmp.builtin = 0u;
+        }
+        if (!tmp.name[0]) {
+            sheng_pen_copy_str(tmp.name, sizeof(tmp.name), tmp.id);
+        }
+        store->profiles[write_idx++] = tmp;
+    }
+    store->count = write_idx;
+
+    // Ensure built-in tablet profile always exists
+    if (sheng_pen_store_find_index(store, SHENG_PEN_PROFILE_ID_TABLET) < 0) {
+        if (store->count >= SHENG_PEN_MAX_PROFILES) {
+            store->count = SHENG_PEN_MAX_PROFILES - 1u;
+        }
+        for (uint32_t i = store->count; i > 0u; --i) {
+            store->profiles[i] = store->profiles[i - 1u];
+        }
+        sheng_pen_profile_init_tablet(&store->profiles[0]);
+        store->count++;
+    }
+
+    // Ensure built-in drawing profile always exists
+    if (sheng_pen_store_find_index(store, SHENG_PEN_PROFILE_ID_DRAWING) < 0) {
+        if (store->count >= SHENG_PEN_MAX_PROFILES) {
+            store->count = SHENG_PEN_MAX_PROFILES - 1u;
+        }
+        uint32_t insert_at = (store->count >= 1u) ? 1u : 0u;
+        for (uint32_t i = store->count; i > insert_at; --i) {
+            store->profiles[i] = store->profiles[i - 1u];
+        }
+        sheng_pen_profile_init_drawing(&store->profiles[insert_at]);
+        store->count++;
+    }
+
+    // Ensure activeProfileId points to an existing profile (fallback to tablet)
+    if (sheng_pen_store_find_index(store, store->activeProfileId) < 0) {
+        sheng_pen_copy_str(store->activeProfileId, sizeof(store->activeProfileId), SHENG_PEN_PROFILE_ID_TABLET);
+    }
+
+    // Sanitize targetProfileId references on SWITCH_PROFILE_TARGET slots
+    for (uint32_t i = 0u; i < store->count; ++i) {
+        for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+            ShengPenKeyBinding *b = &store->profiles[i].keys[s];
+            if (b->shortTargetProfileId[0] &&
+                sheng_pen_store_find_index(store, b->shortTargetProfileId) < 0) {
+                b->shortTargetProfileId[0] = '\0';
+            }
+            if (b->longTargetProfileId[0] &&
+                sheng_pen_store_find_index(store, b->longTargetProfileId) < 0) {
+                b->longTargetProfileId[0] = '\0';
+            }
+        }
+    }
+}
+
+static inline void sheng_pen_store_init_default(ShengPenProfileStore *store) {
+    if (!store) return;
+    memset(store, 0, sizeof(*store));
+    store->version = SHENG_PEN_STORE_VERSION;
+    store->count = 2u;
+    store->enableFocusAirMouse = 0u;
+    sheng_pen_profile_init_tablet(&store->profiles[0]);
+    sheng_pen_profile_init_drawing(&store->profiles[1]);
+    sheng_pen_copy_str(store->activeProfileId, sizeof(store->activeProfileId), SHENG_PEN_PROFILE_ID_TABLET);
+}
+
+static inline int sheng_pen_store_active_index(const ShengPenProfileStore *store) {
+    if (!store || store->count == 0u) return -1;
+    int idx = sheng_pen_store_find_index(store, store->activeProfileId);
+    if (idx >= 0) return idx;
+    idx = sheng_pen_store_find_index(store, SHENG_PEN_PROFILE_ID_TABLET);
+    return (idx >= 0) ? idx : 0;
+}
+
+static inline const ShengPenProfile *sheng_pen_store_active_profile(const ShengPenProfileStore *store) {
+    int idx = sheng_pen_store_active_index(store);
+    if (idx < 0) return NULL;
+    return &store->profiles[idx];
+}
+
+static inline ShengPenProfile *sheng_pen_store_active_profile_mut(ShengPenProfileStore *store) {
+    int idx = sheng_pen_store_active_index(store);
+    if (idx < 0) return NULL;
+    return &store->profiles[idx];
+}
+
+static inline int sheng_pen_store_set_active(ShengPenProfileStore *store, const char *id) {
+    if (!store || !id || !id[0]) return 0;
+    int idx = sheng_pen_store_find_index(store, id);
+    if (idx < 0) return 0;
+    sheng_pen_copy_str(store->activeProfileId, sizeof(store->activeProfileId), store->profiles[idx].id);
+    return 1;
+}
+
+static inline const ShengPenProfile *sheng_pen_store_cycle_next(ShengPenProfileStore *store) {
+    if (!store || store->count == 0u) return NULL;
+    int cur = sheng_pen_store_active_index(store);
+    uint32_t next_idx = (cur >= 0) ? (((uint32_t)cur + 1u) % store->count) : 0u;
+    sheng_pen_copy_str(store->activeProfileId, sizeof(store->activeProfileId), store->profiles[next_idx].id);
+    return &store->profiles[next_idx];
+}
+
+static inline int sheng_pen_store_needs_event_tap(const ShengPenProfileStore *store) {
+    if (!store) return 0;
+    // When Focus air-mouse suppression is enabled (enableFocusAirMouse == 0, default),
+    // the passive CGEventTap must stay active to filter IMU drift MouseMoved events.
+    if (!store->enableFocusAirMouse) return 1;
+    const ShengPenProfile *active = sheng_pen_store_active_profile(store);
+    return sheng_pen_profile_needs_event_tap(active);
+}
+
+static inline int sheng_pen_store_name_exists(const ShengPenProfileStore *store, const char *name) {
+    if (!store || !name) return 0;
+    for (uint32_t i = 0u; i < store->count; ++i) {
+        if (strcmp(store->profiles[i].name, name) == 0) return 1;
+    }
+    return 0;
+}
+
+static inline int sheng_pen_store_add_custom(ShengPenProfileStore *store,
+                                             const char *clone_from_id,
+                                             const char *optional_name,
+                                             char *out_id,
+                                             size_t out_id_cap) {
+    if (!store || store->count >= SHENG_PEN_MAX_PROFILES) return -1;
+
+    int src_idx = sheng_pen_store_find_index(store, clone_from_id);
+    if (src_idx < 0) src_idx = sheng_pen_store_active_index(store);
+
+    ShengPenProfile p;
+    if (src_idx >= 0) {
+        p = store->profiles[src_idx];
+    } else {
+        sheng_pen_profile_init_tablet(&p);
+    }
+    p.builtin = 0u;
+
+    // Pick lowest unused custom_<N> ID
+    char id_buf[SHENG_PEN_PROFILE_ID_CAP];
+    id_buf[0] = '\0';
+    for (uint32_t n = 1u; n <= 999u; ++n) {
+        snprintf(id_buf, sizeof(id_buf), "custom_%u", n);
+        if (sheng_pen_store_find_index(store, id_buf) < 0) break;
+    }
+    sheng_pen_copy_str(p.id, sizeof(p.id), id_buf);
+
+    if (optional_name && optional_name[0]) {
+        sheng_pen_copy_str(p.name, sizeof(p.name), optional_name);
+    } else {
+        char name_buf[SHENG_PEN_PROFILE_NAME_CAP];
+        name_buf[0] = '\0';
+        for (uint32_t n = 1u; n <= 999u; ++n) {
+            // "自定义情景 %u"
+            snprintf(name_buf, sizeof(name_buf), "\xE8\x87\xAA\xE5\xAE\x9A\xE4\xB9\x89\xE6\x83\x85\xE6\x99\xAF %u", n);
+            if (!sheng_pen_store_name_exists(store, name_buf)) break;
+        }
+        sheng_pen_copy_str(p.name, sizeof(p.name), name_buf);
+    }
+
+    sheng_pen_profile_sanitize(&p);
+    uint32_t new_idx = store->count;
+    store->profiles[new_idx] = p;
+    store->count++;
+
+    if (out_id && out_id_cap > 0u) {
+        sheng_pen_copy_str(out_id, out_id_cap, p.id);
+    }
+    return (int)new_idx;
+}
+
+static inline int sheng_pen_store_rename(ShengPenProfileStore *store,
+                                         const char *id,
+                                         const char *new_name) {
+    if (!store || !id || !new_name) return 0;
+    int idx = sheng_pen_store_find_index(store, id);
+    if (idx < 0 || store->profiles[idx].builtin) return 0;
+
+    // Trim leading/trailing ASCII whitespace
+    const char *start = new_name;
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') ++start;
+    const char *end = start + strlen(start);
+    while (end > start && (end[-1] == ' ' || end[-1] == '\t' || end[-1] == '\r' || end[-1] == '\n')) --end;
+    if (end <= start) return 0;
+
+    size_t len = (size_t)(end - start);
+    if (len >= SHENG_PEN_PROFILE_NAME_CAP) len = SHENG_PEN_PROFILE_NAME_CAP - 1u;
+    memcpy(store->profiles[idx].name, start, len);
+    store->profiles[idx].name[len] = '\0';
+    return 1;
+}
+
+static inline int sheng_pen_store_delete(ShengPenProfileStore *store, const char *id) {
+    if (!store || !id || !id[0]) return 0;
+    int idx = sheng_pen_store_find_index(store, id);
+    if (idx < 0 || store->profiles[idx].builtin) return 0;
+
+    const int was_active = (strcmp(store->activeProfileId, id) == 0) ? 1 : 0;
+    for (uint32_t i = (uint32_t)idx; i + 1u < store->count; ++i) {
+        store->profiles[i] = store->profiles[i + 1u];
+    }
+    store->count--;
+    memset(&store->profiles[store->count], 0, sizeof(store->profiles[store->count]));
+
+    if (was_active) {
+        sheng_pen_copy_str(store->activeProfileId, sizeof(store->activeProfileId), SHENG_PEN_PROFILE_ID_TABLET);
+    }
+
+    // Clear any SWITCH_PROFILE_TARGET references pointing to the deleted profile
+    for (uint32_t i = 0u; i < store->count; ++i) {
+        for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+            ShengPenKeyBinding *b = &store->profiles[i].keys[s];
+            if (strcmp(b->shortTargetProfileId, id) == 0) b->shortTargetProfileId[0] = '\0';
+            if (strcmp(b->longTargetProfileId, id) == 0)  b->longTargetProfileId[0] = '\0';
+        }
+    }
+    return 1;
+}
+
+static inline int sheng_pen_store_reset_builtin(ShengPenProfileStore *store, const char *id) {
+    if (!store || !id) return 0;
+    int idx = sheng_pen_store_find_index(store, id);
+    if (idx < 0 || !store->profiles[idx].builtin) return 0;
+    if (strcmp(id, SHENG_PEN_PROFILE_ID_TABLET) == 0) {
+        sheng_pen_profile_init_tablet(&store->profiles[idx]);
         return 1;
     }
-    sheng_pen_preset_drawing(cfg);
+    if (strcmp(id, SHENG_PEN_PROFILE_ID_DRAWING) == 0) {
+        sheng_pen_profile_init_drawing(&store->profiles[idx]);
+        return 1;
+    }
     return 0;
 }
 
-static inline void sheng_pen_config_apply_preset(ShengPenUserConfig *cfg, ShengPenPreset preset) {
-    if (!cfg) return;
-    if (preset == SHENG_PRESET_TABLET_BROWSE) {
-        sheng_pen_preset_tablet(cfg);
-    } else if (preset == SHENG_PRESET_CREATIVE) {
-        sheng_pen_preset_drawing(cfg);
-    } else {
-        cfg->scrollMode = SHENG_SCROLL_OFF;
-        cfg->naturalScroll = 1u;
-        cfg->inertiaEnabled = 1u;
-        cfg->scrollSensitivity = SHENG_PEN_SENSITIVITY_DEFAULT;
-        cfg->dragThresholdPx = SHENG_PEN_DRAG_THRESHOLD_DEFAULT;
-        cfg->lowerKeyAction = SHENG_BTN_NATIVE;
-        cfg->upperKeyAction = SHENG_BTN_NATIVE;
-        cfg->focusKeyAction = SHENG_BTN_NATIVE;
-        sheng_pen_config_sanitize(cfg);
+// ============================================================================
+// Seamless One-Time Migration from v2.2.0 Legacy UserDefaults
+// ============================================================================
+
+static inline void sheng_pen_legacy_v2_action_to_binding(int v2_action, ShengPenKeyBinding *out) {
+    if (!out) return;
+    memset(out, 0, sizeof(*out));
+    switch (v2_action) {
+        case SHENG_V2_BTN_RIGHT_CLICK:
+            out->shortAction = SHENG_ACT_RIGHT_CLICK;
+            break;
+        case SHENG_V2_BTN_UNDO:
+            out->shortAction = SHENG_ACT_UNDO;
+            break;
+        case SHENG_V2_BTN_REDO:
+            out->shortAction = SHENG_ACT_REDO;
+            break;
+        case SHENG_V2_BTN_SCREENSHOT:
+            out->shortAction = SHENG_ACT_SCREENSHOT;
+            break;
+        case SHENG_V2_BTN_SMOOTH_PAGE_DOWN:
+        case SHENG_V2_BTN_SCROLL_DOWN:
+            out->shortAction = SHENG_ACT_SCROLL_DOWN;
+            break;
+        case SHENG_V2_BTN_SMOOTH_PAGE_UP:
+        case SHENG_V2_BTN_SCROLL_UP:
+            out->shortAction = SHENG_ACT_SCROLL_UP;
+            break;
+        case SHENG_V2_BTN_HOLD_SCROLL:
+            out->shortAction = SHENG_ACT_HOLD_SCROLL;
+            break;
+        case SHENG_V2_BTN_FOCUS_SMART:
+            out->shortAction = SHENG_ACT_SWITCH_PROFILE_NEXT;
+            out->longAction  = SHENG_ACT_SCREENSHOT;
+            break;
+        case SHENG_V2_BTN_NATIVE:
+        case SHENG_V2_BTN_MIDDLE_CLICK:
+        case SHENG_V2_BTN_BROWSER_BACK:
+        case SHENG_V2_BTN_BROWSER_FORWARD:
+        case SHENG_V2_BTN_DISABLED:
+        default:
+            out->shortAction = SHENG_ACT_NONE;
+            out->longAction  = SHENG_ACT_NONE;
+            break;
     }
 }
 
-static inline ShengPenButtonAction sheng_pen_config_action_for_slot(const ShengPenUserConfig *cfg,
-                                                                    ShengPenKeySlot slot) {
-    if (!cfg) return SHENG_BTN_NATIVE;
-    if (slot == SHENG_PEN_KEY_LOWER) return cfg->lowerKeyAction;
-    if (slot == SHENG_PEN_KEY_UPPER) return cfg->upperKeyAction;
-    if (slot == SHENG_PEN_KEY_FOCUS) return cfg->focusKeyAction;
-    return SHENG_BTN_NATIVE;
-}
+static inline void sheng_pen_store_migrate_from_v2(ShengPenProfileStore *store,
+                                                   const ShengPenLegacyV2Config *v2) {
+    if (!store) return;
+    sheng_pen_store_init_default(store);
+    if (!v2) return;
 
-static inline int sheng_pen_config_has_hold_scroll_button(const ShengPenUserConfig *cfg) {
-    if (!cfg) return 0;
-    return (cfg->lowerKeyAction == SHENG_BTN_HOLD_SCROLL ||
-            cfg->upperKeyAction == SHENG_BTN_HOLD_SCROLL ||
-            cfg->focusKeyAction == SHENG_BTN_HOLD_SCROLL) ? 1 : 0;
-}
+    const ShengPenScrollMode mode = sheng_pen_sanitize_scroll_mode(v2->scrollMode);
+    const int is_v2_drawing = (mode == SHENG_PEN_SCROLL_OFF &&
+                               v2->lowerKeyAction == SHENG_V2_BTN_UNDO) ? 1 : 0;
+    const int is_v2_tablet  = (mode == SHENG_PEN_SCROLL_TOUCH_DRAG ||
+                               (v2->lowerKeyAction == SHENG_V2_BTN_SCROLL_DOWN &&
+                                v2->upperKeyAction == SHENG_V2_BTN_SCROLL_UP)) ? 1 : 0;
+    const int is_v2_untouched_default = (mode == SHENG_PEN_SCROLL_OFF &&
+                                         v2->lowerKeyAction == SHENG_V2_BTN_NATIVE &&
+                                         v2->upperKeyAction == SHENG_V2_BTN_NATIVE &&
+                                         v2->focusKeyAction == SHENG_V2_BTN_NATIVE) ? 1 : 0;
 
-static inline int sheng_pen_config_needs_event_tap(const ShengPenUserConfig *cfg) {
-    if (!cfg) return 0;
-    if (cfg->scrollMode != SHENG_SCROLL_OFF) return 1;
-    if (cfg->lowerKeyAction != SHENG_BTN_NATIVE) return 1;
-    if (cfg->upperKeyAction != SHENG_BTN_NATIVE) return 1;
-    if (cfg->focusKeyAction != SHENG_BTN_NATIVE) return 1;
-    return 0;
+    if (is_v2_untouched_default) {
+        // Fresh/default v2 user: upgrade smoothly into v3 tablet profile, preserving custom bypass list
+        if (v2->bypassBundles[0]) {
+            sheng_pen_copy_str(store->profiles[0].bypassBundles,
+                               sizeof(store->profiles[0].bypassBundles), v2->bypassBundles);
+            sheng_pen_copy_str(store->profiles[1].bypassBundles,
+                               sizeof(store->profiles[1].bypassBundles), v2->bypassBundles);
+        }
+        sheng_pen_store_sanitize(store);
+        return;
+    }
+
+    ShengPenProfile *target = NULL;
+    if (is_v2_drawing) {
+        target = &store->profiles[1]; // built-in drawing
+        sheng_pen_copy_str(store->activeProfileId, sizeof(store->activeProfileId), SHENG_PEN_PROFILE_ID_DRAWING);
+    } else if (is_v2_tablet) {
+        target = &store->profiles[0]; // built-in tablet
+        sheng_pen_copy_str(store->activeProfileId, sizeof(store->activeProfileId), SHENG_PEN_PROFILE_ID_TABLET);
+    } else {
+        // User had a bespoke v2 configuration -> preserve into a custom profile
+        char new_id[SHENG_PEN_PROFILE_ID_CAP];
+        int idx = sheng_pen_store_add_custom(
+            store, SHENG_PEN_PROFILE_ID_TABLET,
+            "\xE5\xB7\xB2\xE8\xBF\x81\xE7\xA7\xBB\xE9\x85\x8D\xE7\xBD\xAE", // 已迁移配置
+            new_id, sizeof(new_id));
+        if (idx >= 0) {
+            target = &store->profiles[idx];
+            sheng_pen_copy_str(store->activeProfileId, sizeof(store->activeProfileId), new_id);
+        } else {
+            target = &store->profiles[0];
+        }
+    }
+
+    target->scrollMode      = mode;
+    target->naturalScroll   = v2->naturalScroll ? 1u : 0u;
+    target->momentumEnabled = v2->inertiaEnabled ? 1u : 0u;
+    target->scrollSpeed     = sheng_pen_clamp_d(v2->scrollSensitivity, SHENG_PEN_SENSITIVITY_MIN, SHENG_PEN_SENSITIVITY_MAX);
+    target->dragThresholdPx = sheng_pen_clamp_d(v2->dragThresholdPx, SHENG_PEN_DRAG_THRESHOLD_MIN, SHENG_PEN_DRAG_THRESHOLD_MAX);
+    if (v2->bypassBundles[0]) {
+        sheng_pen_copy_str(target->bypassBundles, sizeof(target->bypassBundles), v2->bypassBundles);
+    }
+    sheng_pen_legacy_v2_action_to_binding(v2->lowerKeyAction, &target->keys[SHENG_PEN_KEY_LOWER]);
+    sheng_pen_legacy_v2_action_to_binding(v2->upperKeyAction, &target->keys[SHENG_PEN_KEY_UPPER]);
+    sheng_pen_legacy_v2_action_to_binding(v2->focusKeyAction, &target->keys[SHENG_PEN_KEY_FOCUS]);
+    sheng_pen_store_sanitize(store);
 }
 
 // ============================================================================
@@ -526,13 +1043,270 @@ static inline int sheng_pen_key_correlator_match_cg_event(ShengPenKeyCorrelator 
     return 0;
 }
 
-static inline int sheng_pen_key_correlator_is_hold_scroll_active(const ShengPenKeyCorrelator *corr,
-                                                                 const ShengPenUserConfig *cfg) {
-    if (!corr || !cfg) return 0;
+// ============================================================================
+// Unified 3-Button Independent Short-Press + Long-Press State Machine
+// ============================================================================
+
+static inline void sheng_pen_key_engine_init(ShengPenKeyEngine *eng) {
+    if (!eng) return;
+    memset(eng, 0, sizeof(*eng));
+}
+
+static inline int sheng_pen_key_engine_is_hold_scroll_active(const ShengPenKeyEngine *eng) {
+    if (!eng) return 0;
     for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
-        if (sheng_pen_config_action_for_slot(cfg, (ShengPenKeySlot)s) == SHENG_BTN_HOLD_SCROLL) {
-            if (corr->hidPressed[s] || corr->cgInterceptedActive[s]) return 1;
+        if (eng->slots[s].active &&
+            eng->slots[s].continuousActive &&
+            eng->slots[s].activeContinuousAction == SHENG_ACT_HOLD_SCROLL) {
+            return 1;
         }
+    }
+    return 0;
+}
+
+static inline void sheng_pen_key_engine_on_down(ShengPenKeyEngine *eng,
+                                                const ShengPenProfile *profile,
+                                                ShengPenKeySlot slot,
+                                                int is_auto_repeat,
+                                                uint64_t now_ms,
+                                                ShengPenKeyEngineOutput *out) {
+    ShengPenKeyEngineOutput res;
+    memset(&res, 0, sizeof(res));
+    if (!eng || !profile || slot <= SHENG_PEN_KEY_NONE || slot >= SHENG_PEN_KEY_SLOTS || is_auto_repeat) {
+        if (out) *out = res;
+        return;
+    }
+
+    ShengPenKeySlotState *st = &eng->slots[slot];
+    if (st->active) {
+        if (out) *out = res;
+        return;
+    }
+
+    const ShengPenKeyBinding *b = &profile->keys[slot];
+    if (!sheng_pen_key_binding_is_active(b)) {
+        if (out) *out = res;
+        return;
+    }
+
+    st->active = 1u;
+    st->longFired = 0u;
+    st->instantFired = 0u;
+    st->continuousActive = 0u;
+    st->activeContinuousAction = SHENG_ACT_NONE;
+    st->downMs = now_ms;
+    st->generation++;
+
+    if (b->longAction == SHENG_ACT_NONE) {
+        // Zero-latency path: fire shortAction immediately at 0 ms on KeyDown!
+        st->instantFired = 1u;
+        res.action = b->shortAction;
+        sheng_pen_copy_str(res.targetProfileId, sizeof(res.targetProfileId), b->shortTargetProfileId);
+
+        if (sheng_pen_action_is_scroll_glide(b->shortAction)) {
+            st->continuousActive = 1u;
+            st->activeContinuousAction = b->shortAction;
+            res.cmd = SHENG_KEY_CMD_START_GLIDE_HOLD;
+        } else if (b->shortAction == SHENG_ACT_HOLD_SCROLL) {
+            st->continuousActive = 1u;
+            st->activeContinuousAction = SHENG_ACT_HOLD_SCROLL;
+            res.cmd = SHENG_KEY_CMD_START_HOLD_SCROLL;
+        } else {
+            res.cmd = SHENG_KEY_CMD_FIRE_DISCRETE;
+        }
+    } else {
+        // Long press configured: arm timer for profile->longPressMs
+        res.startTimer = 1u;
+        res.timerGeneration = st->generation;
+        res.timerDelayMs = sheng_pen_clamp_u32(
+            profile->longPressMs, SHENG_PEN_LONG_PRESS_MIN_MS, SHENG_PEN_LONG_PRESS_MAX_MS);
+    }
+
+    if (out) *out = res;
+}
+
+static inline void sheng_pen_key_engine_on_timer(ShengPenKeyEngine *eng,
+                                                 const ShengPenProfile *profile,
+                                                 ShengPenKeySlot slot,
+                                                 uint64_t generation,
+                                                 ShengPenKeyEngineOutput *out) {
+    ShengPenKeyEngineOutput res;
+    memset(&res, 0, sizeof(res));
+    if (!eng || !profile || slot <= SHENG_PEN_KEY_NONE || slot >= SHENG_PEN_KEY_SLOTS) {
+        if (out) *out = res;
+        return;
+    }
+
+    ShengPenKeySlotState *st = &eng->slots[slot];
+    if (!st->active || st->longFired || st->instantFired || st->generation != generation) {
+        if (out) *out = res;
+        return;
+    }
+
+    const ShengPenKeyBinding *b = &profile->keys[slot];
+    st->longFired = 1u;
+    if (b->longAction == SHENG_ACT_NONE) {
+        if (out) *out = res;
+        return;
+    }
+
+    res.action = b->longAction;
+    sheng_pen_copy_str(res.targetProfileId, sizeof(res.targetProfileId), b->longTargetProfileId);
+
+    if (sheng_pen_action_is_scroll_glide(b->longAction)) {
+        st->continuousActive = 1u;
+        st->activeContinuousAction = b->longAction;
+        res.cmd = SHENG_KEY_CMD_START_GLIDE_HOLD;
+    } else if (b->longAction == SHENG_ACT_HOLD_SCROLL) {
+        st->continuousActive = 1u;
+        st->activeContinuousAction = SHENG_ACT_HOLD_SCROLL;
+        res.cmd = SHENG_KEY_CMD_START_HOLD_SCROLL;
+    } else {
+        res.cmd = SHENG_KEY_CMD_FIRE_DISCRETE;
+    }
+
+    if (out) *out = res;
+}
+
+static inline void sheng_pen_key_engine_on_up(ShengPenKeyEngine *eng,
+                                              const ShengPenProfile *profile,
+                                              ShengPenKeySlot slot,
+                                              uint64_t now_ms,
+                                              ShengPenKeyEngineOutput *out) {
+    ShengPenKeyEngineOutput res;
+    memset(&res, 0, sizeof(res));
+    if (!eng || !profile || slot <= SHENG_PEN_KEY_NONE || slot >= SHENG_PEN_KEY_SLOTS) {
+        if (out) *out = res;
+        return;
+    }
+
+    ShengPenKeySlotState *st = &eng->slots[slot];
+    if (!st->active) {
+        if (out) *out = res;
+        return;
+    }
+
+    const uint8_t was_instant = st->instantFired;
+    const uint8_t was_long    = st->longFired;
+    const uint8_t was_cont    = st->continuousActive;
+    const ShengPenAction cont_act = st->activeContinuousAction;
+    const uint64_t held_ms    = (now_ms >= st->downMs) ? (now_ms - st->downMs) : 0ull;
+
+    st->active = 0u;
+    st->longFired = 0u;
+    st->instantFired = 0u;
+    st->continuousActive = 0u;
+    st->activeContinuousAction = SHENG_ACT_NONE;
+    st->generation++;
+
+    if (!was_instant) {
+        res.cancelTimer = 1u;
+    }
+
+    if (was_cont) {
+        res.action = cont_act;
+        if (sheng_pen_action_is_scroll_glide(cont_act)) {
+            res.cmd = SHENG_KEY_CMD_STOP_GLIDE_HOLD;
+        } else if (cont_act == SHENG_ACT_HOLD_SCROLL) {
+            res.cmd = SHENG_KEY_CMD_STOP_HOLD_SCROLL;
+        }
+        if (out) *out = res;
+        return;
+    }
+
+    if (was_instant || was_long) {
+        // Already dispatched cleanly; never double-fire on release.
+        if (out) *out = res;
+        return;
+    }
+
+    const ShengPenKeyBinding *b = &profile->keys[slot];
+    const uint32_t threshold = sheng_pen_clamp_u32(
+        profile->longPressMs, SHENG_PEN_LONG_PRESS_MIN_MS, SHENG_PEN_LONG_PRESS_MAX_MS);
+
+    if (held_ms >= (uint64_t)threshold && b->longAction != SHENG_ACT_NONE) {
+        // Delayed timer race: key was held >= longPressMs before release
+        res.action = b->longAction;
+        sheng_pen_copy_str(res.targetProfileId, sizeof(res.targetProfileId), b->longTargetProfileId);
+        if (sheng_pen_action_is_scroll_glide(b->longAction)) {
+            // Fire a crisp single smooth impulse so it never stays stuck after KeyUp
+            res.cmd = SHENG_KEY_CMD_FIRE_GLIDE_IMPULSE;
+        } else if (b->longAction == SHENG_ACT_HOLD_SCROLL) {
+            res.cmd = SHENG_KEY_CMD_NONE;
+        } else {
+            res.cmd = SHENG_KEY_CMD_FIRE_DISCRETE;
+        }
+    } else if (b->shortAction != SHENG_ACT_NONE) {
+        // Short press released before longPressMs
+        res.action = b->shortAction;
+        sheng_pen_copy_str(res.targetProfileId, sizeof(res.targetProfileId), b->shortTargetProfileId);
+        if (sheng_pen_action_is_scroll_glide(b->shortAction)) {
+            // Short scroll while longAction != NONE -> crisp ~360px eased impulse!
+            res.cmd = SHENG_KEY_CMD_FIRE_GLIDE_IMPULSE;
+        } else if (b->shortAction == SHENG_ACT_HOLD_SCROLL) {
+            res.cmd = SHENG_KEY_CMD_NONE;
+        } else {
+            res.cmd = SHENG_KEY_CMD_FIRE_DISCRETE;
+        }
+    }
+
+    if (out) *out = res;
+}
+
+static inline void sheng_pen_key_engine_reset_all(ShengPenKeyEngine *eng,
+                                                  uint8_t *out_cancel_timers,
+                                                  uint8_t *out_stop_glide,
+                                                  uint8_t *out_stop_hold_scroll) {
+    uint8_t cancel_timers = 0u;
+    uint8_t stop_glide = 0u;
+    uint8_t stop_hold = 0u;
+    if (eng) {
+        for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+            ShengPenKeySlotState *st = &eng->slots[s];
+            if (st->active) {
+                cancel_timers = 1u;
+                if (st->continuousActive) {
+                    if (sheng_pen_action_is_scroll_glide(st->activeContinuousAction)) {
+                        stop_glide = 1u;
+                    } else if (st->activeContinuousAction == SHENG_ACT_HOLD_SCROLL) {
+                        stop_hold = 1u;
+                    }
+                }
+            }
+            st->active = 0u;
+            st->longFired = 0u;
+            st->instantFired = 0u;
+            st->continuousActive = 0u;
+            st->activeContinuousAction = SHENG_ACT_NONE;
+            st->downMs = 0ull;
+            st->generation++;
+        }
+    }
+    if (out_cancel_timers)    *out_cancel_timers = cancel_timers;
+    if (out_stop_glide)       *out_stop_glide = stop_glide;
+    if (out_stop_hold_scroll) *out_stop_hold_scroll = stop_hold;
+}
+
+// ============================================================================
+// Focus Key IMU Air-Mouse Default-OFF Suppression Classifier
+// ============================================================================
+
+// Decide whether a kCGEventMouseMoved event should be suppressed as Xiaomi
+// Focus Pen BLE Report ID 1 IMU air-mouse cursor drift.
+// Returns 1 to suppress, 0 to pass through untouched.
+static inline int sheng_pen_should_suppress_air_mouse(int enable_focus_air_mouse,
+                                                      int is_tablet_point_event,
+                                                      int pen_touching_screen,
+                                                      int focus_key_held,
+                                                      uint64_t now_ns,
+                                                      uint64_t last_pen_air_mouse_ns) {
+    if (enable_focus_air_mouse) return 0;
+    if (is_tablet_point_event || pen_touching_screen) return 0;
+    if (focus_key_held) return 1;
+    if (last_pen_air_mouse_ns > 0ull &&
+        now_ns >= last_pen_air_mouse_ns &&
+        (now_ns - last_pen_air_mouse_ns) <= SHENG_PEN_AIR_MOUSE_SUPPRESS_NS) {
+        return 1;
     }
     return 0;
 }
@@ -612,29 +1386,29 @@ static inline int sheng_pen_ax_role_is_interactive_bypass(const char *ax_role) {
 }
 
 static inline ShengPenDragDecision sheng_pen_should_intercept_drag(
-    const ShengPenUserConfig *cfg,
+    const ShengPenProfile *profile,
     int is_stylus_event,
     int hold_scroll_key_down,
     int modifier_bypass,
     const char *target_bundle_id,
     const char *ax_role,
     int ax_is_editable_text) {
-    if (!cfg) return SHENG_DRAG_PASSTHROUGH;
+    if (!profile) return SHENG_DRAG_PASSTHROUGH;
 
     // 1. Explicit hold-scroll side button always takes priority (even in creative apps
     //    when the user deliberately holds the designated pan/scroll side button).
     if (hold_scroll_key_down &&
-        (cfg->scrollMode == SHENG_SCROLL_HOLD_BUTTON ||
-         cfg->scrollMode == SHENG_SCROLL_SMART_GLOBAL ||
-         sheng_pen_config_has_hold_scroll_button(cfg))) {
+        (profile->scrollMode == SHENG_PEN_SCROLL_HOLD_BUTTON ||
+         profile->scrollMode == SHENG_PEN_SCROLL_TOUCH_DRAG ||
+         sheng_pen_profile_has_hold_scroll_button(profile))) {
         return SHENG_DRAG_HOLD_SCROLL;
     }
 
-    // 2. Smart Global Stylus Scroll mode only; never touch trackpad/mouse events.
-    if (cfg->scrollMode != SHENG_SCROLL_SMART_GLOBAL) return SHENG_DRAG_PASSTHROUGH;
+    // 2. Smart Touch-Drag Scroll mode only; never touch trackpad/mouse events.
+    if (profile->scrollMode != SHENG_PEN_SCROLL_TOUCH_DRAG) return SHENG_DRAG_PASSTHROUGH;
     if (!is_stylus_event) return SHENG_DRAG_PASSTHROUGH;
     if (modifier_bypass) return SHENG_DRAG_PASSTHROUGH;
-    if (sheng_pen_bundle_in_csv(cfg->bypassBundles, target_bundle_id)) return SHENG_DRAG_PASSTHROUGH;
+    if (sheng_pen_bundle_in_csv(profile->bypassBundles, target_bundle_id)) return SHENG_DRAG_PASSTHROUGH;
     if (ax_is_editable_text) return SHENG_DRAG_PASSTHROUGH;
     if (sheng_pen_ax_role_is_interactive_bypass(ax_role)) return SHENG_DRAG_PASSTHROUGH;
 
@@ -696,9 +1470,6 @@ static inline void sheng_pen_scroll_vel_push(ShengPenScrollEngine *eng,
     }
 }
 
-// Compute smooth net displacement / elapsed window velocity over the last
-// SHENG_PEN_VEL_WINDOW_MS (~36 ms) with minimum denominator SHENG_PEN_VEL_MIN_SPAN_MS
-// (16 ms) so 2 ms / 6 ms paired BackBoard LDrag frames never spike launch velocity.
 static inline void sheng_pen_scroll_compute_launch_velocity(const ShengPenScrollEngine *eng,
                                                             uint64_t now_ms,
                                                             double *out_vx,
@@ -733,7 +1504,6 @@ static inline void sheng_pen_scroll_compute_launch_velocity(const ShengPenScroll
         sum_dx += s->dx;
         sum_dy += s->dy;
         if (k + 1u == eng->velHistCount && eng->velHistCount == SHENG_PEN_VEL_HISTORY_CAP) {
-            // Buffer full: fall back to oldest sample's timestamp if scrollStartMs is older
             if (s->tsMs > span_start_ts && s->tsMs < newest_ts) {
                 span_start_ts = s->tsMs;
             }
@@ -790,9 +1560,6 @@ static inline void sheng_pen_scroll_cancel_inertia(ShengPenScrollEngine *eng,
     if (out) *out = res;
 }
 
-// Cancel active PENDING/SCROLLING states when the stylus leaves proximity
-// (kCGTabletProximityEventEnterProximity == 0) WITHOUT killing natural inertia
-// coasting and WITHOUT firing a phantom synthetic click.
 static inline void sheng_pen_scroll_on_proximity_leave(ShengPenScrollEngine *eng,
                                                        uint64_t now_ms,
                                                        ShengPenScrollOutput *out) {
@@ -821,18 +1588,14 @@ static inline void sheng_pen_scroll_on_proximity_leave(ShengPenScrollEngine *eng
             res.emitScroll = 1u;
             res.scrollDx = 0;
             res.scrollDy = 0;
-            res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+            res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
             res.momentumPhase = SHENG_MOMENTUM_NONE;
         }
     }
-    // SHENG_SCROLL_STATE_INERTIA is intentionally preserved so a flick-and-lift
-    // far away from the tablet coasts smoothly to a natural stop.
 
     if (out) *out = res;
 }
 
-// Full reset on tap timeout / engine stop / mode change: cleanly closes any open
-// scroll phase (CANCELLED) or open momentum phase (MOMENTUM_END).
 static inline void sheng_pen_scroll_on_cancel_all(ShengPenScrollEngine *eng,
                                                   ShengPenScrollOutput *out) {
     ShengPenScrollOutput res;
@@ -850,7 +1613,7 @@ static inline void sheng_pen_scroll_on_cancel_all(ShengPenScrollEngine *eng,
         res.emitScroll = 1u;
         res.scrollDx = 0;
         res.scrollDy = 0;
-        res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+        res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
         res.momentumPhase = SHENG_MOMENTUM_NONE;
     } else if (eng->momentumPhaseOpen) {
         eng->momentumPhaseOpen = 0u;
@@ -902,7 +1665,7 @@ static inline void sheng_pen_scroll_extract_pixels_raw(ShengPenScrollEngine *eng
 }
 
 static inline void sheng_pen_scroll_on_down(ShengPenScrollEngine *eng,
-                                            const ShengPenUserConfig *cfg,
+                                            const ShengPenProfile *profile,
                                             double x,
                                             double y,
                                             uint64_t now_ms,
@@ -910,7 +1673,7 @@ static inline void sheng_pen_scroll_on_down(ShengPenScrollEngine *eng,
                                             ShengPenScrollOutput *out) {
     ShengPenScrollOutput res;
     memset(&res, 0, sizeof(res));
-    if (!eng || !cfg) {
+    if (!eng || !profile) {
         if (out) *out = res;
         return;
     }
@@ -930,7 +1693,7 @@ static inline void sheng_pen_scroll_on_down(ShengPenScrollEngine *eng,
         res.emitScroll = 1u;
         res.scrollDx = 0;
         res.scrollDy = 0;
-        res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+        res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
         res.momentumPhase = SHENG_MOMENTUM_NONE;
     }
 
@@ -940,7 +1703,7 @@ static inline void sheng_pen_scroll_on_down(ShengPenScrollEngine *eng,
     eng->holdHoverMode = 0u;
 
     double eff_thresh = sheng_pen_clamp_d(
-        cfg->dragThresholdPx, SHENG_PEN_DRAG_THRESHOLD_MIN, SHENG_PEN_DRAG_THRESHOLD_MAX);
+        profile->dragThresholdPx, SHENG_PEN_DRAG_THRESHOLD_MIN, SHENG_PEN_DRAG_THRESHOLD_MAX);
     if (decision == SHENG_DRAG_SMART_SCROLL &&
         eng->lastScrollEndMs > 0ull &&
         now_ms >= eng->lastScrollEndMs &&
@@ -977,7 +1740,7 @@ static inline void sheng_pen_scroll_on_down(ShengPenScrollEngine *eng,
 }
 
 static inline void sheng_pen_scroll_enter_inertia_or_idle(ShengPenScrollEngine *eng,
-                                                          const ShengPenUserConfig *cfg,
+                                                          const ShengPenProfile *profile,
                                                           uint64_t now_ms,
                                                           ShengPenScrollOutput *res) {
     eng->lastScrollEndMs = now_ms;
@@ -995,7 +1758,7 @@ static inline void sheng_pen_scroll_enter_inertia_or_idle(ShengPenScrollEngine *
     double vx = 0.0, vy = 0.0;
     sheng_pen_scroll_compute_launch_velocity(eng, now_ms, &vx, &vy);
     const double speed = hypot(vx, vy);
-    if (cfg->inertiaEnabled && speed >= SHENG_PEN_INERTIA_MIN_START_VEL) {
+    if (profile->momentumEnabled && speed >= SHENG_PEN_INERTIA_MIN_START_VEL) {
         eng->state = SHENG_SCROLL_STATE_INERTIA;
         eng->velX = vx;
         eng->velY = vy;
@@ -1011,7 +1774,7 @@ static inline void sheng_pen_scroll_enter_inertia_or_idle(ShengPenScrollEngine *
 }
 
 static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
-                                            const ShengPenUserConfig *cfg,
+                                            const ShengPenProfile *profile,
                                             double x,
                                             double y,
                                             uint64_t now_ms,
@@ -1020,20 +1783,20 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
                                             ShengPenScrollOutput *out) {
     ShengPenScrollOutput res;
     memset(&res, 0, sizeof(res));
-    if (!eng || !cfg) {
+    if (!eng || !profile) {
         if (out) *out = res;
         return;
     }
 
     const double sens = sheng_pen_clamp_d(
-        cfg->scrollSensitivity, SHENG_PEN_SENSITIVITY_MIN, SHENG_PEN_SENSITIVITY_MAX);
-    const double sign = cfg->naturalScroll ? 1.0 : -1.0;
+        profile->scrollSpeed, SHENG_PEN_SENSITIVITY_MIN, SHENG_PEN_SENSITIVITY_MAX);
+    const double sign = profile->naturalScroll ? 1.0 : -1.0;
 
     if (eng->state == SHENG_SCROLL_STATE_IDLE) {
         if (!is_dragged && hold_scroll_key_down &&
-            (cfg->scrollMode == SHENG_SCROLL_HOLD_BUTTON ||
-             cfg->scrollMode == SHENG_SCROLL_SMART_GLOBAL ||
-             sheng_pen_config_has_hold_scroll_button(cfg))) {
+            (profile->scrollMode == SHENG_PEN_SCROLL_HOLD_BUTTON ||
+             profile->scrollMode == SHENG_PEN_SCROLL_TOUCH_DRAG ||
+             sheng_pen_profile_has_hold_scroll_button(profile))) {
             eng->state = SHENG_SCROLL_STATE_SCROLLING;
             eng->holdHoverMode = 1u;
             eng->downX = x;
@@ -1079,7 +1842,7 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
 
     if (eng->state == SHENG_SCROLL_STATE_PENDING) {
         if (!is_dragged && !eng->holdHoverMode) {
-            // Missed LeftMouseUp: left button is no longer down -> self-heal cleanly to IDLE.
+            // Missed LeftMouseUp: left button is no longer down -> self-heal cleanly to IDLE (B2-2).
             eng->state = SHENG_SCROLL_STATE_IDLE;
             eng->accumX = 0.0;
             eng->accumY = 0.0;
@@ -1093,14 +1856,13 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
         const double dist = hypot(total_dx, total_dy);
         const double thresh = (eng->activeDragThresholdPx >= SHENG_PEN_DRAG_THRESHOLD_MIN)
             ? eng->activeDragThresholdPx
-            : sheng_pen_clamp_d(cfg->dragThresholdPx,
+            : sheng_pen_clamp_d(profile->dragThresholdPx,
                                 SHENG_PEN_DRAG_THRESHOLD_MIN,
                                 SHENG_PEN_DRAG_THRESHOLD_MAX);
         if (dist < thresh) {
             if (out) *out = res;
             return;
         }
-        // Crossed threshold -> enter active scrolling and emit initial BEGAN displacement.
         eng->state = SHENG_SCROLL_STATE_SCROLLING;
         const double sdx = total_dx * sens * sign;
         const double sdy = total_dy * sens * sign;
@@ -1118,8 +1880,7 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
 
     // SHENG_SCROLL_STATE_SCROLLING
     if (!is_dragged && !eng->holdHoverMode) {
-        // Missed LeftMouseUp or interleaved plain MouseMoved -> self-heal cleanly to IDLE
-        // and close any open scroll phase with CANCELLED (0,0) without scrolling on hover.
+        // Missed LeftMouseUp or interleaved plain MouseMoved -> self-heal cleanly to IDLE (B2-2)
         eng->state = SHENG_SCROLL_STATE_IDLE;
         eng->lastScrollEndMs = now_ms;
         eng->accumX = 0.0;
@@ -1130,14 +1891,14 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
             res.emitScroll = 1u;
             res.scrollDx = 0;
             res.scrollDy = 0;
-            res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+            res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
             res.momentumPhase = SHENG_MOMENTUM_NONE;
         }
         if (out) *out = res;
         return;
     }
     if (eng->holdHoverMode && !hold_scroll_key_down) {
-        sheng_pen_scroll_enter_inertia_or_idle(eng, cfg, now_ms, &res);
+        sheng_pen_scroll_enter_inertia_or_idle(eng, profile, now_ms, &res);
         if (out) *out = res;
         return;
     }
@@ -1160,18 +1921,17 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
 }
 
 static inline void sheng_pen_scroll_on_up(ShengPenScrollEngine *eng,
-                                          const ShengPenUserConfig *cfg,
+                                          const ShengPenProfile *profile,
                                           uint64_t now_ms,
                                           ShengPenScrollOutput *out) {
     ShengPenScrollOutput res;
     memset(&res, 0, sizeof(res));
-    if (!eng || !cfg) {
+    if (!eng || !profile) {
         if (out) *out = res;
         return;
     }
 
     if (eng->state == SHENG_SCROLL_STATE_PENDING) {
-        // Released before activeDragThresholdPx -> synthesize crisp click at original point!
         res.consumeEvent = 1u;
         res.emitClick = 1u;
         res.clickX = eng->downX;
@@ -1182,20 +1942,20 @@ static inline void sheng_pen_scroll_on_up(ShengPenScrollEngine *eng,
         sheng_pen_scroll_vel_reset(eng);
     } else if (eng->state == SHENG_SCROLL_STATE_SCROLLING) {
         res.consumeEvent = eng->holdHoverMode ? 0u : 1u;
-        sheng_pen_scroll_enter_inertia_or_idle(eng, cfg, now_ms, &res);
+        sheng_pen_scroll_enter_inertia_or_idle(eng, profile, now_ms, &res);
     }
 
     if (out) *out = res;
 }
 
 static inline void sheng_pen_scroll_on_hold_key_released(ShengPenScrollEngine *eng,
-                                                         const ShengPenUserConfig *cfg,
+                                                         const ShengPenProfile *profile,
                                                          uint64_t now_ms,
                                                          ShengPenScrollOutput *out) {
     ShengPenScrollOutput res;
     memset(&res, 0, sizeof(res));
-    if (eng && cfg && eng->state == SHENG_SCROLL_STATE_SCROLLING && eng->holdHoverMode) {
-        sheng_pen_scroll_enter_inertia_or_idle(eng, cfg, now_ms, &res);
+    if (eng && profile && eng->state == SHENG_SCROLL_STATE_SCROLLING && eng->holdHoverMode) {
+        sheng_pen_scroll_enter_inertia_or_idle(eng, profile, now_ms, &res);
     }
     if (out) *out = res;
 }
@@ -1255,49 +2015,8 @@ static inline void sheng_pen_scroll_on_inertia_tick(ShengPenScrollEngine *eng,
     if (out) *out = res;
 }
 
-static inline void sheng_pen_scroll_trigger_smooth_page(ShengPenScrollEngine *eng,
-                                                        const ShengPenUserConfig *cfg,
-                                                        int page_down,
-                                                        uint64_t now_ms,
-                                                        ShengPenScrollOutput *out) {
-    ShengPenScrollOutput res;
-    memset(&res, 0, sizeof(res));
-    if (!eng || !cfg) {
-        if (out) *out = res;
-        return;
-    }
-
-    if (eng->scrollPhaseOpen) {
-        eng->scrollPhaseOpen = 0u;
-        res.emitScroll = 1u;
-        res.scrollDx = 0;
-        res.scrollDy = 0;
-        res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
-        res.momentumPhase = SHENG_MOMENTUM_NONE;
-    }
-
-    const double sens = sheng_pen_clamp_d(
-        cfg->scrollSensitivity, SHENG_PEN_SENSITIVITY_MIN, SHENG_PEN_SENSITIVITY_MAX);
-    // Negative wheel1 scrolls viewport down (content moves up); positive scrolls up.
-    const double dir = page_down ? -1.0 : 1.0;
-    const uint8_t already_in_momentum = (eng->state == SHENG_SCROLL_STATE_INERTIA && eng->momentumPhaseOpen) ? 1u : 0u;
-    eng->state = SHENG_SCROLL_STATE_INERTIA;
-    eng->holdHoverMode = 0u;
-    eng->velX = 0.0;
-    eng->velY = sheng_pen_clamp_d(
-        dir * SHENG_PEN_SMOOTH_PAGE_IMPULSE_VEL * (sens / SHENG_PEN_SENSITIVITY_DEFAULT),
-        -SHENG_PEN_INERTIA_MAX_VEL,
-        SHENG_PEN_INERTIA_MAX_VEL);
-    eng->accumX = 0.0;
-    eng->accumY = 0.0;
-    eng->lastInertiaMs = now_ms;
-    eng->momentumPhaseOpen = already_in_momentum;
-    res.startInertiaTimer = 1u;
-    if (out) *out = res;
-}
-
 // ============================================================================
-// Pure-C Button-Triggered Smooth Continuous Scroll Glide (SCROLL_DOWN / UP)
+// Pure-C Button Smooth Scroll Glide (Both 0ms Continuous Hold & Crisp Impulse)
 // ============================================================================
 
 static inline void sheng_pen_btn_glide_init(ShengPenButtonGlide *g) {
@@ -1317,24 +2036,27 @@ static inline void sheng_pen_btn_glide_cancel(ShengPenButtonGlide *g,
             g->phaseOpen = 0u;
             res.emitScroll = 1u;
             res.scrollDy = 0;
-            res.scrollPhase = SHENG_SCROLL_PHASE_CANCELLED;
+            res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
         }
         g->active = 0u;
+        g->held = 0u;
         g->startMs = 0ull;
+        g->lastTickMs = 0ull;
         g->durationMs = 0ull;
         g->targetDy = 0;
         g->emittedDy = 0;
+        g->accumDy = 0.0;
+        g->holdVel = 0.0;
     }
     if (out) *out = res;
 }
 
-// Start a smooth ease-out cubic continuous scroll glide (~360 pt over ~144 ms).
-// scroll_down != 0 -> targetDy = -360 (moves viewport DOWN to reveal lower content).
-// scroll_down == 0 -> targetDy = +360 (moves viewport UP to reveal higher content).
-static inline void sheng_pen_btn_glide_start(ShengPenButtonGlide *g,
-                                             int scroll_down,
-                                             uint64_t now_ms,
-                                             ShengPenButtonGlideOutput *out) {
+// Start a one-shot eased ~360pt smooth page-scroll impulse (~144 ms, BEGAN->CHANGED->ENDED).
+// Used when SCROLL_DOWN/SCROLL_UP is fired as a short press on a button that also has a longAction.
+static inline void sheng_pen_btn_glide_start_impulse(ShengPenButtonGlide *g,
+                                                     int scroll_down,
+                                                     uint64_t now_ms,
+                                                     ShengPenButtonGlideOutput *out) {
     ShengPenButtonGlideOutput res;
     memset(&res, 0, sizeof(res));
     if (!g) {
@@ -1345,18 +2067,90 @@ static inline void sheng_pen_btn_glide_start(ShengPenButtonGlide *g,
     if (g->phaseOpen) {
         g->phaseOpen = 0u;
         res.emitCancelPrev = 1u;
-        res.prevClosePhase = SHENG_SCROLL_PHASE_CANCELLED;
+        res.prevClosePhase = SHENG_SCROLL_PHASE_ENDED;
     }
 
     g->active = 1u;
     g->phaseOpen = 0u;
+    g->held = 0u;
+    g->mode = SHENG_GLIDE_MODE_IMPULSE;
+    g->scrollDown = scroll_down ? 1 : 0;
+    g->scrollSpeed = 1.0;
     g->startMs = now_ms;
+    g->lastTickMs = now_ms;
     g->durationMs = SHENG_PEN_BTN_GLIDE_DURATION_MS;
     g->targetDy = scroll_down ? -(int32_t)SHENG_PEN_BTN_GLIDE_TOTAL_PT
                               :  (int32_t)SHENG_PEN_BTN_GLIDE_TOTAL_PT;
     g->emittedDy = 0;
+    g->accumDy = 0.0;
+    g->holdVel = 0.0;
     res.startTimer = 1u;
 
+    if (out) *out = res;
+}
+
+// Start a 0 ms instant continuous smooth scroll glide while button is held.
+// Emits immediate initial BEGAN pixel step on KeyDown and glides smoothly until stop_hold/cancel.
+static inline void sheng_pen_btn_glide_start_hold(ShengPenButtonGlide *g,
+                                                  int scroll_down,
+                                                  double scroll_speed,
+                                                  uint64_t now_ms,
+                                                  ShengPenButtonGlideOutput *out) {
+    ShengPenButtonGlideOutput res;
+    memset(&res, 0, sizeof(res));
+    if (!g) {
+        if (out) *out = res;
+        return;
+    }
+
+    if (g->phaseOpen) {
+        g->phaseOpen = 0u;
+        res.emitCancelPrev = 1u;
+        res.prevClosePhase = SHENG_SCROLL_PHASE_ENDED;
+    }
+
+    const double spd = sheng_pen_clamp_d(scroll_speed, SHENG_PEN_SENSITIVITY_MIN, SHENG_PEN_SENSITIVITY_MAX);
+    const int32_t init_dy = scroll_down ? -SHENG_PEN_BTN_HOLD_INITIAL_STEP_PT : SHENG_PEN_BTN_HOLD_INITIAL_STEP_PT;
+
+    g->active = 1u;
+    g->phaseOpen = 1u;
+    g->held = 1u;
+    g->mode = SHENG_GLIDE_MODE_HOLD;
+    g->scrollDown = scroll_down ? 1 : 0;
+    g->scrollSpeed = spd;
+    g->startMs = now_ms;
+    g->lastTickMs = now_ms;
+    g->durationMs = 0ull;
+    g->targetDy = 0;
+    g->emittedDy = init_dy;
+    g->accumDy = 0.0;
+    g->holdVel = (scroll_down ? -1.0 : 1.0) * SHENG_PEN_BTN_HOLD_MIN_VEL_PTS * spd;
+
+    res.emitScroll = 1u;
+    res.scrollDy = init_dy;
+    res.scrollPhase = SHENG_SCROLL_PHASE_BEGAN;
+    res.startTimer = 1u;
+
+    if (out) *out = res;
+}
+
+// Transition continuous held glide into a brief velvety ease-out deceleration tail,
+// concluding cleanly with SHENG_SCROLL_PHASE_ENDED (0) and stopTimer = 1.
+static inline void sheng_pen_btn_glide_stop_hold(ShengPenButtonGlide *g,
+                                                 uint64_t now_ms,
+                                                 ShengPenButtonGlideOutput *out) {
+    ShengPenButtonGlideOutput res;
+    memset(&res, 0, sizeof(res));
+    if (!g || !g->active || g->mode != SHENG_GLIDE_MODE_HOLD) {
+        if (out) *out = res;
+        return;
+    }
+    g->held = 0u;
+    g->lastTickMs = now_ms;
+    const double dir = g->scrollDown ? -1.0 : 1.0;
+    if (fabs(g->holdVel) < 900.0) {
+        g->holdVel = dir * 900.0;
+    }
     if (out) *out = res;
 }
 
@@ -1371,6 +2165,55 @@ static inline void sheng_pen_btn_glide_tick(ShengPenButtonGlide *g,
         return;
     }
 
+    if (g->mode == SHENG_GLIDE_MODE_HOLD) {
+        const double dt_ms = (now_ms > g->lastTickMs) ? (double)(now_ms - g->lastTickMs) : (double)SHENG_PEN_BTN_GLIDE_STEP_MS;
+        const double dt_sec = sheng_pen_clamp_d(dt_ms / 1000.0, 0.001, 0.05);
+        g->lastTickMs = now_ms;
+
+        const double dir = g->scrollDown ? -1.0 : 1.0;
+        if (g->held) {
+            const double elapsed_ms = (now_ms >= g->startMs) ? (double)(now_ms - g->startMs) : 0.0;
+            const double ramp = sheng_pen_clamp_d(elapsed_ms / SHENG_PEN_BTN_HOLD_RAMP_MS, 0.0, 1.0);
+            const double vel_mag = (SHENG_PEN_BTN_HOLD_MIN_VEL_PTS +
+                                    (SHENG_PEN_BTN_HOLD_MAX_VEL_PTS - SHENG_PEN_BTN_HOLD_MIN_VEL_PTS) * ramp) * g->scrollSpeed;
+            g->holdVel = dir * vel_mag;
+        } else {
+            g->holdVel *= exp(-SHENG_PEN_BTN_HOLD_RELEASE_DECAY * dt_sec);
+            if (fabs(g->holdVel) < SHENG_PEN_BTN_HOLD_STOP_VEL_PTS) {
+                g->active = 0u;
+                g->accumDy = 0.0;
+                g->holdVel = 0.0;
+                res.stopTimer = 1u;
+                if (g->phaseOpen) {
+                    g->phaseOpen = 0u;
+                    res.emitScroll = 1u;
+                    res.scrollDy = 0;
+                    res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
+                }
+                if (out) *out = res;
+                return;
+            }
+        }
+
+        g->accumDy += g->holdVel * dt_sec;
+        const int32_t step = (int32_t)trunc(g->accumDy);
+        g->accumDy -= (double)step;
+        if (step != 0) {
+            g->emittedDy += step;
+            res.emitScroll = 1u;
+            res.scrollDy = step;
+            if (!g->phaseOpen) {
+                g->phaseOpen = 1u;
+                res.scrollPhase = SHENG_SCROLL_PHASE_BEGAN;
+            } else {
+                res.scrollPhase = SHENG_SCROLL_PHASE_CHANGED;
+            }
+        }
+        if (out) *out = res;
+        return;
+    }
+
+    // SHENG_GLIDE_MODE_IMPULSE (~360 pt over ~144 ms ease-out cubic)
     const uint64_t dur = (g->durationMs > 0ull) ? g->durationMs : SHENG_PEN_BTN_GLIDE_DURATION_MS;
     const uint64_t elapsed = (now_ms >= g->startMs) ? (now_ms - g->startMs) : 0ull;
 
@@ -1402,7 +2245,7 @@ static inline void sheng_pen_btn_glide_tick(ShengPenButtonGlide *g,
 
     const double u = (double)elapsed / (double)dur;
     const double inv = 1.0 - u;
-    const double eased = 1.0 - inv * inv * inv; // smooth ease-out cubic
+    const double eased = 1.0 - inv * inv * inv;
     const int32_t desired = (int32_t)llround((double)g->targetDy * eased);
     const int32_t delta = desired - g->emittedDy;
     if (delta != 0) {
@@ -1421,86 +2264,7 @@ static inline void sheng_pen_btn_glide_tick(ShengPenButtonGlide *g,
 }
 
 // ============================================================================
-// Focus Key Short-vs-Long Press State Machine (450 ms threshold)
-// ============================================================================
-
-static inline void sheng_pen_focus_press_init(ShengPenFocusPress *fp) {
-    if (!fp) return;
-    memset(fp, 0, sizeof(*fp));
-}
-
-static inline void sheng_pen_focus_press_on_down(ShengPenFocusPress *fp,
-                                                 int is_auto_repeat,
-                                                 uint64_t now_ms,
-                                                 ShengPenFocusPressOutput *out) {
-    ShengPenFocusPressOutput res;
-    memset(&res, 0, sizeof(res));
-    if (!fp || is_auto_repeat || fp->active) {
-        if (out) *out = res;
-        return;
-    }
-    fp->active = 1u;
-    fp->longFired = 0u;
-    fp->downMs = now_ms;
-    fp->generation++;
-    res.startTimer = 1u;
-    res.timerGeneration = fp->generation;
-    if (out) *out = res;
-}
-
-static inline void sheng_pen_focus_press_on_timer(ShengPenFocusPress *fp,
-                                                  uint64_t generation,
-                                                  ShengPenFocusPressOutput *out) {
-    ShengPenFocusPressOutput res;
-    memset(&res, 0, sizeof(res));
-    if (fp && fp->active && !fp->longFired && fp->generation == generation) {
-        fp->longFired = 1u;
-        res.action = SHENG_FOCUS_ACT_SCREENSHOT;
-    }
-    if (out) *out = res;
-}
-
-static inline void sheng_pen_focus_press_on_up(ShengPenFocusPress *fp,
-                                               uint64_t now_ms,
-                                               ShengPenFocusPressOutput *out) {
-    ShengPenFocusPressOutput res;
-    memset(&res, 0, sizeof(res));
-    if (!fp || !fp->active) {
-        if (out) *out = res;
-        return;
-    }
-    const uint8_t already_long = fp->longFired;
-    const uint64_t held_ms = (now_ms >= fp->downMs) ? (now_ms - fp->downMs) : 0ull;
-    fp->active = 0u;
-    fp->longFired = 0u;
-    fp->generation++;
-    res.cancelTimer = 1u;
-    if (!already_long) {
-        res.action = (held_ms >= SHENG_PEN_LONG_PRESS_MS)
-            ? SHENG_FOCUS_ACT_SCREENSHOT
-            : SHENG_FOCUS_ACT_TOGGLE_MODE;
-    }
-    if (out) *out = res;
-}
-
-static inline void sheng_pen_focus_press_reset(ShengPenFocusPress *fp,
-                                               ShengPenFocusPressOutput *out) {
-    ShengPenFocusPressOutput res;
-    memset(&res, 0, sizeof(res));
-    if (fp) {
-        if (fp->active) {
-            res.cancelTimer = 1u;
-        }
-        fp->active = 0u;
-        fp->longFired = 0u;
-        fp->downMs = 0ull;
-        fp->generation++;
-    }
-    if (out) *out = res;
-}
-
-// ============================================================================
-// Live Kernel Feel Sysctl Allowlist & Range Validator (Zero Shell Injection)
+// Live Kernel Feel Sysctl Allowlist, Range Validator & Diff Batch Builder
 // ============================================================================
 
 static inline const char *sheng_pen_sysctl_canonical_name(ShengPenKernelSysctlId id) {
@@ -1512,12 +2276,6 @@ static inline const char *sheng_pen_sysctl_canonical_name(ShengPenKernelSysctlId
         case SHENG_SYSCTL_NONE:
         default:                      return NULL;
     }
-}
-
-static inline int32_t sheng_pen_clamp_i32(int32_t v, int32_t lo, int32_t hi) {
-    if (v < lo) return lo;
-    if (v > hi) return hi;
-    return v;
 }
 
 static inline ShengPenKernelSysctlId sheng_pen_sysctl_lookup(const char *key,
@@ -1550,10 +2308,6 @@ static inline ShengPenKernelSysctlId sheng_pen_sysctl_lookup(const char *key,
     return SHENG_SYSCTL_NONE;
 }
 
-// Strictly validate a kernel sysctl key against the 4 allowlisted kern.unixnu_pen_*
-// OIDs and validate/clamp the integer value to exact kernel bounds.
-// Returns 1 if key is allowlisted AND value is within valid range, 0 otherwise.
-// When out_clamped is provided, also writes the clamped integer for allowlisted keys.
 static inline int sheng_pen_sysctl_validate(const char *key,
                                             int32_t raw_val,
                                             ShengPenKernelSysctlId *out_id,
@@ -1570,9 +2324,6 @@ static inline int sheng_pen_sysctl_validate(const char *key,
     return (raw_val >= lo && raw_val <= hi) ? 1 : 0;
 }
 
-// Format a strictly validated "<canonical_oid>=<int>" argument for `sysctl -w`.
-// Uses only the compile-time canonical OID string (never copies caller input),
-// guaranteeing zero shell/AppleScript metacharacters. Returns 1 on success.
 static inline int sheng_pen_sysctl_format_assignment(const char *key,
                                                      int32_t raw_val,
                                                      char *out_buf,
@@ -1596,18 +2347,64 @@ static inline int sheng_pen_sysctl_format_assignment(const char *key,
     return 1;
 }
 
+// Build a minimal diff batch of strictly validated "<oid>=<int>" assignments
+// for only the allowlisted OIDs that are available in the running kernel
+// (bit set in current_valid_mask) AND whose target value differs from current.
+static inline void sheng_pen_sysctl_build_diff_batch(const ShengPenKernelFeelConfig *target,
+                                                     const ShengPenKernelFeelConfig *current,
+                                                     uint8_t current_valid_mask,
+                                                     ShengPenSysctlBatch *out_batch) {
+    if (!out_batch) return;
+    memset(out_batch, 0, sizeof(*out_batch));
+    if (!target || !current || current_valid_mask == 0u) return;
+
+    ShengPenKernelFeelConfig t = *target;
+    sheng_pen_kernel_feel_sanitize(&t);
+
+    if ((current_valid_mask & SHENG_PEN_SYSCTL_MASK_HOVER_MOVE) && current->hoverMove != t.hoverMove) {
+        if (sheng_pen_sysctl_format_assignment("kern.unixnu_pen_hover_move", t.hoverMove,
+                                               out_batch->assignments[out_batch->count],
+                                               sizeof(out_batch->assignments[0]))) {
+            out_batch->count++;
+        }
+    }
+    if ((current_valid_mask & SHENG_PEN_SYSCTL_MASK_LIFT_DROP) && current->liftDrop != t.liftDrop) {
+        if (sheng_pen_sysctl_format_assignment("kern.unixnu_pen_lift_drop", t.liftDrop,
+                                               out_batch->assignments[out_batch->count],
+                                               sizeof(out_batch->assignments[0]))) {
+            out_batch->count++;
+        }
+    }
+    if ((current_valid_mask & SHENG_PEN_SYSCTL_MASK_TAP_SLOP) && current->tapSlop != t.tapSlop) {
+        if (sheng_pen_sysctl_format_assignment("kern.unixnu_pen_tap_slop", t.tapSlop,
+                                               out_batch->assignments[out_batch->count],
+                                               sizeof(out_batch->assignments[0]))) {
+            out_batch->count++;
+        }
+    }
+    if ((current_valid_mask & SHENG_PEN_SYSCTL_MASK_PMAX) && current->pmax != t.pmax) {
+        if (sheng_pen_sysctl_format_assignment("kern.unixnu_pen_pmax", t.pmax,
+                                               out_batch->assignments[out_batch->count],
+                                               sizeof(out_batch->assignments[0]))) {
+            out_batch->count++;
+        }
+    }
+}
+
 // Map live kern.unixnu_pen_pmax value to pressure sensitivity PopUp index:
-//   0 = Soft (3000), 1 = Standard (4095), 2 = Firm (6000)
+//   0 = Soft (3000), 1 = Standard (4095), 2 = Firm (6000), 3 = High (8191)
 static inline int sheng_pen_sysctl_pmax_to_preset_index(int32_t pmax) {
     if (pmax <= 3547) return 0;
     if (pmax <= 5047) return 1;
-    return 2;
+    if (pmax <= 7095) return 2;
+    return 3;
 }
 
 static inline int32_t sheng_pen_sysctl_preset_index_to_pmax(int index) {
     if (index <= 0) return SHENG_PEN_SYSCTL_PMAX_SOFT;
     if (index == 1) return SHENG_PEN_SYSCTL_PMAX_STD;
-    return SHENG_PEN_SYSCTL_PMAX_FIRM;
+    if (index == 2) return SHENG_PEN_SYSCTL_PMAX_FIRM;
+    return SHENG_PEN_SYSCTL_PMAX_HIGH;
 }
 
 #ifdef __cplusplus

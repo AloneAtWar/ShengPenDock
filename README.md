@@ -1,56 +1,52 @@
 # ShengPenDock
 
-**Clean-room macOS menu-bar companion app (`v2.2.0`) and AppKit event probe for Xiaomi Focus Pen 1st-Gen (`M80p`, VID `0x0022` / PID `0x4D80`) on Xiaomi Pad 6S Pro (`sheng`) running macOS 27.3 (`UniXNU-sheng`).**
+**Clean-room macOS menu-bar companion app (`v3.0.0`) and AppKit event probe for Xiaomi Focus Pen 1st-Gen (`M80p`, VID `0x0022` / PID `0x4D80`) on Xiaomi Pad 6S Pro (`sheng`) running macOS 27.3 (`UniXNU-sheng`).**
 
-> **License & Independence**: 100% clean-room `BSD-2-Clause-Patent` with zero GPL code. The `UniXNU-sheng` pure-kernel `IOHIDEventService` stylus driver (`ShengPenHidService`) works completely standalone — `ShengPenDock.app` is strictly optional for magnetic dock monitoring, battery display, scroll ergonomics, button remapping, and live feel toggles.
+> **License & Independence**: 100% clean-room `BSD-2-Clause-Patent` with zero GPL code. The `UniXNU-sheng` pure-kernel `IOHIDEventService` stylus driver (`ShengPenHidService`) works completely standalone — `ShengPenDock.app` is strictly optional for magnetic dock monitoring, battery display, profile-based workflows, 3-key short/long press mapping, Focus air-mouse filtering, and per-profile kernel feel hot-switching.
 
 ## Download & Install
 
 Prebuilt macOS arm64 packages (`.dmg` drag-to-Applications installer, `.zip`, `.tar.gz`, `PenEventProbe`, CLI tools, and `SHA256SUMS.txt`) are published on **[GitHub Releases](https://github.com/AloneAtWar/ShengPenDock/releases/latest)**.
 
-1. Download **`ShengPenDock-v2.2.0-macos-arm64.dmg`** (or the latest release) from [Releases](https://github.com/AloneAtWar/ShengPenDock/releases/latest), open the disk image, and drag **`ShengPenDock.app`** into **`Applications`**.
+1. Download **`ShengPenDock-v3.0.0-macos-arm64.dmg`** (or the latest release) from [Releases](https://github.com/AloneAtWar/ShengPenDock/releases/latest), open the disk image, and drag **`ShengPenDock.app`** into **`Applications`**.
 2. Clear the macOS quarantine attribute (releases are ad-hoc signed without an Apple Developer ID):
 
    ```sh
    xattr -cr /Applications/ShengPenDock.app
    ```
 
-3. Open **`ShengPenDock.app`** and grant **Accessibility** permission in **System Settings -> Privacy & Security -> Accessibility**.
+3. Open **`ShengPenDock.app`** and grant **Accessibility** (and optionally **Input Monitoring** for passive HID correlation) in **System Settings -> Privacy & Security**.
 4. **Upgrading from an older build?** Reset the stale Accessibility entry before re-enabling (ad-hoc signatures change the CDHash across builds):
 
    ```sh
    tccutil reset Accessibility com.unixnu.sheng-pen-dock
    ```
 
-## Features (v2.2.0)
+## Features (v3.0.0)
 
-- **Magnetic Dock & Charging Telemetry**: Reads `ShengBattery`'s `ShengPenState` IORegistry dictionary (`Hall3`/`Hall4` active-low polarity, wireless TX state, `Vout`/`Iout`/mW power, dock SoC, misalignment warnings) with debounced auto-pair and exponential backoff.
-- **Undocked BLE Accessory Battery**: Resolves dock SoC when attached, live BLE accessory battery via `dlsym(IOPSCopyPowerSourcesByType)` (zero `IOBluetooth` linkage) when undocked, and a 30-minute fallback cache.
-- **Tablet & Drawing Presets**:
-  - **Tablet Browse**: Smart Global continuous pixel scrolling (`10 pt` tap-vs-drag threshold, AXRole/drawing-app auto-bypass, sliding-window velocity inertia), Lower = Smooth Scroll Down, Upper = Smooth Scroll Up, Focus = Smart Focus.
-  - **Drawing / Creative**: Native tip drag (`scrollMode=OFF`), Lower = Undo (`Cmd+Z`), Upper = Redo (`Cmd+Shift+Z`), Focus = Smart Focus.
-- **Focus Key Smart Toggle + HUD**: Short press (`< 450 ms`) switches seamlessly between Tablet and Drawing modes with a translucent floating HUD; long press (`>= 450 ms`) triggers macOS screenshot (`Cmd+Shift+4`). Keyboard isolation (`80 ms` HID key correlation) ensures the Xiaomi Magnetic Keyboard's `PageUp`/`PageDown`/`F19` keys are never hijacked.
-- **Native Continuous Pixel Scrolling**: Balanced `IsContinuous=1`, `ScrollPhase` (`BEGAN -> CHANGED -> ENDED/CANCELLED`), and `MomentumPhase` (`BEGIN -> CONTINUE -> END`) events, plus 140 ms post-scroll refractory filtering and proximity-leave recovery.
-- **Live Kernel Feel Controls**: Preferences toggles for `kern.unixnu_pen_hover_move`, `kern.unixnu_pen_lift_drop`, `kern.unixnu_pen_tap_slop`, and `kern.unixnu_pen_pmax` (strictly allowlisted and range-validated in `ShengPenSettingsCore.h`).
-- **Diagnostic CLI & Event Probe**:
-  - `sheng-pen-dock --status` / `--pair` / `--daemon`
-  - `PenEventProbe.app` (`pen-event-probe --seconds 30`): Live AppKit `NSEvent` HUD and summary for `LDown`/`LDrag`/`LUp`/`TabPt`, pressure (`0.0..1.0`), and independent X/Y tilt.
+- **Profile-Centric Workflows (`情景模式`)**: Up to 12 persisted profiles with automatic one-time migration from `v2.2.0`:
+  - **Built-in `平板模式` (`tablet`)**: Smart Touch-Drag continuous scrolling (`10 pt` threshold, `1.0×` speed, natural scroll + momentum, creative-app bypass), Lower = 0 ms continuous Smooth Scroll Down, Upper = 0 ms continuous Smooth Scroll Up, Focus = Short press cycle profile / Long press area screenshot (`⌘⇧4`), Kernel Feel auto-sync (`hover_move=0, lift_drop=55, tap_slop=90, pmax=4095`).
+  - **Built-in `绘图模式` (`drawing`)**: Native pressure/tilt passthrough (`scrollMode=OFF`), Lower = Undo (`⌘Z`), Upper = Redo (`⌘⇧Z`), Focus = Short press cycle profile / Long press area screenshot (`⌘⇧4`), Kernel Feel auto-sync (`hover_move=1, lift_drop=55, tap_slop=40, pmax=4095`).
+  - **Custom Profiles**: Clone, rename, delete (with safe fallback to `tablet`), and one-click factory reset for built-in profiles.
+- **Unified 3-Button Short + Long Press Engine (6 Action Slots)**: Independent Short Press and Long Press actions on Lower (`0x4E`), Upper (`0x4B`), and Focus (`0x6E`) with per-profile threshold (`300–800 ms`, default `420 ms`). When Long Press is `无 (NONE)`, Short Press fires at **0 ms** on KeyDown (with continuous held scrolling for `SCROLL_DOWN`/`SCROLL_UP`). Strict `80 ms` HID key correlation ensures the Xiaomi Magnetic Keyboard's `PageUp`/`PageDown` keys are never hijacked.
+- **Focus Key Air-Mouse Default-OFF Toggle**: Passively observes `0022:4D80` Mouse HID reports (zero device seizure) and suppresses unintended Focus-key IMU cursor drift by default while keeping stylus strokes, tablet-point hover, and keyboard trackpad 100% untouched. Toggling ON or quitting immediately restores native BLE Report ID 1 air-mouse behavior.
+- **Scheme D Ultra-Compact Fixed-Width `22 pt` Retina Menu Bar Icon**: Strictly identical `26 pt` menu bar width whether battery digits are ON (stacked horizontal stylus + bold monospaced digits) or OFF (diagonal stylus + micro battery fill bar), with native light/dark adaptation and semantic charging/low-battery tints.
+- **Per-Profile Kernel Feel `sysctl` Auto-Sync (~15 ms)**: Diff-batched, allowlisted writes for `kern.unixnu_pen_{hover_move,lift_drop,tap_slop,pmax}` (`lift_drop` 0..90, `tap_slop` 0..300, `pmax` 1024..16383). Headless profile switches silently use `sudo -n` and never interrupt work with password dialogs.
+- **Magnetic Dock Telemetry & Diagnostic Tools**: Reads `ShengBattery`'s `ShengPenState` (active-low `Hall3`/`Hall4`, wireless TX power, dock SoC, misalignment alerts), undocked BLE battery via `dlsym(IOPSCopyPowerSourcesByType)` (zero `IOBluetooth` linkage), headless CLI (`--status`, `--pair`, `--daemon`), and `PenEventProbe.app`.
 
 ## Permissions & Optional Passwordless Sysctl
 
-### Accessibility (TCC)
+### Accessibility & Input Monitoring (TCC)
 
-Smart scrolling and button remapping use a passive `CGEventTap`, which requires granting **Accessibility** permission to `ShengPenDock.app` in **System Settings -> Privacy & Security -> Accessibility**.
-
-Because local builds are ad-hoc signed (`codesign --sign -`), rebuilding the app changes its CDHash and macOS will require re-granting Accessibility. Reset the stale entry cleanly with:
+Button remapping, Focus air-mouse filtering, and smart scrolling use a passive `CGEventTap` (Accessibility) and passive `IOHIDManager` observer (Input Monitoring). After rebuilding an ad-hoc signed app, reset the stale Accessibility entry cleanly with:
 
 ```sh
 tccutil reset Accessibility com.unixnu.sheng-pen-dock
 ```
 
-### Optional Least-Privilege Sudoers for Live Kernel Feel Toggles
+### Optional Least-Privilege Sudoers for ~15 ms Per-Profile Kernel Feel Sync
 
-The kernel `kern.unixnu_pen_*` sysctls require root for writes. Without sudoers, `ShengPenDock` falls back to standard macOS authentication prompts; for instant zero-prompt toggles, install a tightly scoped sudoers rule covering **only** the 4 allowlisted OIDs:
+Without sudoers, headless profile switches stay non-blocking (showing a brief HUD hint) while manual edits inside Preferences support standard macOS authentication prompts. For instant ~15 ms passwordless profile hot-switching, install a tightly scoped sudoers rule covering **only** the 4 allowlisted OIDs:
 
 ```sh
 sudo visudo -f /etc/sudoers.d/sheng-pen-sysctl
@@ -66,10 +62,10 @@ sudo visudo -f /etc/sudoers.d/sheng-pen-sysctl
 
 ## Build & Test
 
-### Host Unit Tests (18/18, Portable C++20 / C11)
+### Host Unit Tests (Portable C++20 / C11)
 
 ```sh
-# C++20 unit test suite (18/18 tests)
+# C++20 unit test suite
 c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_sheng_pen_dock.cpp -o /tmp/test_sheng_pen_dock
 /tmp/test_sheng_pen_dock
 
@@ -86,10 +82,8 @@ On macOS (arm64, Xcode Command Line Tools installed):
 ```sh
 bash scripts/build-macos.sh dist
 # Or specify an explicit release version:
-bash scripts/build-macos.sh dist 2.2.0
+bash scripts/build-macos.sh dist 3.0.0
 ```
-
-This runs the Clang C++20 ASan/UBSan test suite, compiles arm64 bundles with `-Wall -Wextra -Werror -fobjc-arc`, verifies `plutil -lint`, zero `IOBluetooth` linkage, and `codesign --verify --deep --strict`, and packages the drag-to-Applications `.dmg` installer, `.zip`, `.tar.gz` archives, and `SHA256SUMS.txt` in `dist/`.
 
 ## License
 

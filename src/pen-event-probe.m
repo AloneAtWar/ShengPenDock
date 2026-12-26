@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Clean-room macOS AppKit NSEvent tablet/pointer probe for verifying Xiaomi
 // Focus Pen 1st-Gen (M80p) click/drag, pressure (0..1), tilt, and button
-// delivery across touch-pen=1 / 2 / 3 modes.
+// delivery across UniXNU-sheng touch-pen modes (including mode 4 pure-kernel
+// ShengPenHidService).
 //
 // Usage:
 //   pen-event-probe [--seconds 30]

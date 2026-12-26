@@ -21,7 +21,7 @@ on:
           - macos-15
           - macos-14
       release_tag:
-        description: 'Optional release tag (e.g. v2.2.0) to publish or update a GitHub Release'
+        description: 'Optional release tag (e.g. v3.0.0) to publish or update a GitHub Release'
         required: false
         default: ''
         type: string
