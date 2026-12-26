@@ -1,16 +1,42 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: BSD-2-Clause-Patent
 # Run ASan/UBSan host unit tests, then build, ad-hoc sign, verify, smoke-test,
-# and package ShengPenDock.app (v2.2.0) and PenEventProbe.app (arm64 macOS 15+)
-# plus standalone CLI binaries.
+# and package ShengPenDock.app (arm64 macOS 15+) as a drag-to-Applications .dmg
+# installer, .zip, and .tar.gz archives, alongside PenEventProbe.app, standalone
+# CLI binaries, and SHA256SUMS.txt.
 set -euo pipefail
 
+DEFAULT_VERSION="2.2.0"
+
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-OUT_DIR="${1:-$REPO_ROOT/dist}"
+OUT_DIR_ARG="${1:-$REPO_ROOT/dist}"
+RAW_VERSION="${2:-$DEFAULT_VERSION}"
+VER="${RAW_VERSION#v}"
 SRC_DIR="$REPO_ROOT/src"
 TESTS_DIR="$REPO_ROOT/tests"
 
-rm -rf "$OUT_DIR"
+if [[ ! "$VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+    echo "ERROR: Invalid version string '$RAW_VERSION' (expected X.Y.Z or vX.Y.Z)" >&2
+    exit 1
+fi
+
+if [[ -z "$OUT_DIR_ARG" || "$OUT_DIR_ARG" == "/" || "$OUT_DIR_ARG" == "." || "$OUT_DIR_ARG" == ".." || "$OUT_DIR_ARG" == "$REPO_ROOT" ]]; then
+    echo "ERROR: Refusing unsafe output directory '$OUT_DIR_ARG'" >&2
+    exit 1
+fi
+
+DMG_STAGE=""
+cleanup() {
+    if [[ -n "$DMG_STAGE" && -d "$DMG_STAGE" ]]; then
+        rm -rf "$DMG_STAGE"
+    fi
+}
+trap cleanup EXIT
+
+rm -rf "$OUT_DIR_ARG"
+mkdir -p "$OUT_DIR_ARG"
+OUT_DIR="$(cd "$OUT_DIR_ARG" && pwd)"
+
 mkdir -p "$OUT_DIR/ShengPenDock.app/Contents/MacOS" \
          "$OUT_DIR/PenEventProbe.app/Contents/MacOS" \
          "$OUT_DIR/cli"
@@ -23,7 +49,7 @@ xcrun --sdk macosx clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
 "$TEST_BIN"
 rm -f "$TEST_BIN"
 
-echo "=== 1. Compiling ShengPenDock (arm64, -Wall -Wextra -Werror -fobjc-arc) ==="
+echo "=== 1. Compiling ShengPenDock v${VER} (arm64, -Wall -Wextra -Werror -fobjc-arc) ==="
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O2 \
     -Wall -Wextra -Werror -fobjc-arc \
     -framework Foundation -framework AppKit -framework ApplicationServices \
@@ -40,7 +66,7 @@ xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O2 \
     -o "$OUT_DIR/PenEventProbe.app/Contents/MacOS/PenEventProbe"
 
 echo "=== 3. Writing Info.plist manifests ==="
-cat > "$OUT_DIR/ShengPenDock.app/Contents/Info.plist" <<'PLIST'
+cat > "$OUT_DIR/ShengPenDock.app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -60,9 +86,9 @@ cat > "$OUT_DIR/ShengPenDock.app/Contents/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.2.0</string>
+    <string>${VER}</string>
     <key>CFBundleVersion</key>
-    <string>2.2.0</string>
+    <string>${VER}</string>
     <key>LSMinimumSystemVersion</key>
     <string>15.0</string>
     <key>LSUIElement</key>
@@ -138,14 +164,74 @@ file "$OUT_DIR/ShengPenDock.app/Contents/MacOS/ShengPenDock" \
 "$OUT_DIR/ShengPenDock.app/Contents/MacOS/ShengPenDock" --status
 "$OUT_DIR/PenEventProbe.app/Contents/MacOS/PenEventProbe" --help
 
-echo "=== 6. Packaging tarballs & SHA256SUMS ==="
-COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/ShengPenDock.app.tar.gz" -C "$OUT_DIR" ShengPenDock.app
-COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/PenEventProbe.app.tar.gz" -C "$OUT_DIR" PenEventProbe.app
-COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/sheng-pen-tools-arm64.tar.gz" -C "$OUT_DIR/cli" sheng-pen-dock pen-event-probe
+echo "=== 6. Packaging drag-to-Applications DMG installer & release archives (v${VER}) ==="
+DMG_NAME="ShengPenDock-v${VER}-macos-arm64.dmg"
+ZIP_NAME="ShengPenDock-v${VER}-macos-arm64.zip"
+APP_TAR_NAME="ShengPenDock-v${VER}-macos-arm64.tar.gz"
+PROBE_TAR_NAME="PenEventProbe-v${VER}-macos-arm64.tar.gz"
+CLI_TAR_NAME="sheng-pen-cli-v${VER}-macos-arm64.tar.gz"
 
+DMG_PATH="$OUT_DIR/$DMG_NAME"
+DMG_VOLNAME="ShengPenDock ${VER}"
+DMG_STAGE="$OUT_DIR/dmg-stage"
+rm -rf "$DMG_STAGE"
+mkdir -p "$DMG_STAGE"
+
+ditto "$OUT_DIR/ShengPenDock.app" "$DMG_STAGE/ShengPenDock.app"
+ln -s /Applications "$DMG_STAGE/Applications"
+codesign --verify --deep --strict "$DMG_STAGE/ShengPenDock.app"
+
+DMG_CREATED=0
+for attempt in 1 2 3; do
+    rm -f "$DMG_PATH"
+    if [[ -d "/Volumes/$DMG_VOLNAME" ]]; then
+        hdiutil detach "/Volumes/$DMG_VOLNAME" -force >/dev/null 2>&1 || true
+    fi
+    if hdiutil create -volname "$DMG_VOLNAME" -srcfolder "$DMG_STAGE" -ov -format UDZO "$DMG_PATH"; then
+        DMG_CREATED=1
+        break
+    fi
+    echo "WARN: hdiutil create attempt ${attempt}/3 failed; retrying..." >&2
+    if [[ -d "/Volumes/$DMG_VOLNAME" ]]; then
+        hdiutil detach "/Volumes/$DMG_VOLNAME" -force >/dev/null 2>&1 || true
+    fi
+    sleep 3
+done
+
+if [[ "$DMG_CREATED" -ne 1 ]]; then
+    echo "ERROR: Failed to create $DMG_PATH after 3 attempts" >&2
+    exit 1
+fi
+
+hdiutil verify "$DMG_PATH"
+
+rm -rf "$DMG_STAGE"
+DMG_STAGE=""
+
+ditto -c -k --sequesterRsrc --keepParent "$OUT_DIR/ShengPenDock.app" "$OUT_DIR/$ZIP_NAME"
+COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/$APP_TAR_NAME" -C "$OUT_DIR" ShengPenDock.app
+COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/$PROBE_TAR_NAME" -C "$OUT_DIR" PenEventProbe.app
+COPYFILE_DISABLE=1 tar -czf "$OUT_DIR/$CLI_TAR_NAME" -C "$OUT_DIR/cli" sheng-pen-dock pen-event-probe
+
+echo "=== 7. Generating & verifying SHA256SUMS.txt ==="
 (
     cd "$OUT_DIR"
-    shasum -a 256 ShengPenDock.app.tar.gz PenEventProbe.app.tar.gz sheng-pen-tools-arm64.tar.gz > SHA256SUMS
-    cat SHA256SUMS
+    ASSETS=(
+        "$PROBE_TAR_NAME"
+        "$DMG_NAME"
+        "$APP_TAR_NAME"
+        "$ZIP_NAME"
+        "$CLI_TAR_NAME"
+    )
+    shasum -a 256 "${ASSETS[@]}" | LC_ALL=C sort -k2,2 > SHA256SUMS.txt
+    shasum -a 256 -c SHA256SUMS.txt
+    cat SHA256SUMS.txt
 )
-ls -lh "$OUT_DIR/ShengPenDock.app.tar.gz" "$OUT_DIR/PenEventProbe.app.tar.gz" "$OUT_DIR/sheng-pen-tools-arm64.tar.gz"
+
+ls -lh \
+    "$OUT_DIR/$DMG_NAME" \
+    "$OUT_DIR/$ZIP_NAME" \
+    "$OUT_DIR/$APP_TAR_NAME" \
+    "$OUT_DIR/$PROBE_TAR_NAME" \
+    "$OUT_DIR/$CLI_TAR_NAME" \
+    "$OUT_DIR/SHA256SUMS.txt"

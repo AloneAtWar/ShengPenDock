@@ -4,6 +4,24 @@
 
 > **协议与独立性说明**：本项目为 100% 净室实现的 `BSD-2-Clause-Patent` 开源代码，不含任何 GPL 代码。`UniXNU-sheng` 中的纯内核 `IOHIDEventService` 触控笔驱动（`ShengPenHidService`）完全可独立工作；`ShengPenDock.app` 仅作为可选伴侣应用，提供磁吸充电底座状态、电量显示、触控滚动体验、侧键/焦点键映射以及内核手感参数热切换。
 
+## 下载与安装
+
+预编译的 macOS arm64 安装包（`.dmg` 拖入应用程序安装包、`.zip`、`.tar.gz`、`PenEventProbe`、命令行工具与 `SHA256SUMS.txt`）均发布在 **[GitHub Releases](https://github.com/AloneAtWar/ShengPenDock/releases/latest)**。
+
+1. 前往 [Releases 页面](https://github.com/AloneAtWar/ShengPenDock/releases/latest) 下载 **`ShengPenDock-v2.2.0-macos-arm64.dmg`**（或最新版本），双击打开镜像并将 **`ShengPenDock.app`** 拖入 **`Applications`**（应用程序）文件夹。
+2. 清除 macOS 隔离属性（发布包使用 ad-hoc 签名，未经过 Apple 开发者公证）：
+
+   ```sh
+   xattr -cr /Applications/ShengPenDock.app
+   ```
+
+3. 启动 **`ShengPenDock.app`**，在 **系统设置 -> 隐私与安全性 -> 辅助功能** 中勾选授权。
+4. **从旧版本升级？** 由于 ad-hoc 签名每次构建都会变化 CDHash，升级后请先重置旧的辅助功能授权条目再重新勾选：
+
+   ```sh
+   tccutil reset Accessibility com.unixnu.sheng-pen-dock
+   ```
+
 ## 核心功能（v2.2.0）
 
 - **磁吸底座霍尔与无线充电遥测**：读取 `ShengBattery` 发布的 `ShengPenState` IORegistry 字典（`Hall3`/`Hall4` 低有效极性、无线 TX 状态、`Vout`/`Iout`/mW 功率、底座电量、未对齐告警），支持防抖自动配对与指数退避。
@@ -67,9 +85,11 @@ printf '#include "ShengPenDockCore.h"\n#include "ShengPenSettingsCore.h"\nint ma
 
 ```sh
 bash scripts/build-macos.sh dist
+# 或显式指定发布版本号：
+bash scripts/build-macos.sh dist 2.2.0
 ```
 
-脚本将依次运行 Clang C++20 ASan/UBSan 测试、以 `-Wall -Wextra -Werror -fobjc-arc` 编译 arm64 应用包、校验 `plutil -lint` / 零 `IOBluetooth` 链接 / `codesign --verify --deep --strict`，并在 `dist/` 目录生成 `.tar.gz` 归档与 `SHA256SUMS`。
+脚本将依次运行 Clang C++20 ASan/UBSan 测试、以 `-Wall -Wextra -Werror -fobjc-arc` 编译 arm64 应用包、校验 `plutil -lint` / 零 `IOBluetooth` 链接 / `codesign --verify --deep --strict`，并在 `dist/` 目录生成拖入安装 `.dmg`、`.zip`、`.tar.gz` 归档与 `SHA256SUMS.txt`。
 
 ## 开源协议
 

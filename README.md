@@ -4,6 +4,24 @@
 
 > **License & Independence**: 100% clean-room `BSD-2-Clause-Patent` with zero GPL code. The `UniXNU-sheng` pure-kernel `IOHIDEventService` stylus driver (`ShengPenHidService`) works completely standalone — `ShengPenDock.app` is strictly optional for magnetic dock monitoring, battery display, scroll ergonomics, button remapping, and live feel toggles.
 
+## Download & Install
+
+Prebuilt macOS arm64 packages (`.dmg` drag-to-Applications installer, `.zip`, `.tar.gz`, `PenEventProbe`, CLI tools, and `SHA256SUMS.txt`) are published on **[GitHub Releases](https://github.com/AloneAtWar/ShengPenDock/releases/latest)**.
+
+1. Download **`ShengPenDock-v2.2.0-macos-arm64.dmg`** (or the latest release) from [Releases](https://github.com/AloneAtWar/ShengPenDock/releases/latest), open the disk image, and drag **`ShengPenDock.app`** into **`Applications`**.
+2. Clear the macOS quarantine attribute (releases are ad-hoc signed without an Apple Developer ID):
+
+   ```sh
+   xattr -cr /Applications/ShengPenDock.app
+   ```
+
+3. Open **`ShengPenDock.app`** and grant **Accessibility** permission in **System Settings -> Privacy & Security -> Accessibility**.
+4. **Upgrading from an older build?** Reset the stale Accessibility entry before re-enabling (ad-hoc signatures change the CDHash across builds):
+
+   ```sh
+   tccutil reset Accessibility com.unixnu.sheng-pen-dock
+   ```
+
 ## Features (v2.2.0)
 
 - **Magnetic Dock & Charging Telemetry**: Reads `ShengBattery`'s `ShengPenState` IORegistry dictionary (`Hall3`/`Hall4` active-low polarity, wireless TX state, `Vout`/`Iout`/mW power, dock SoC, misalignment warnings) with debounced auto-pair and exponential backoff.
@@ -67,9 +85,11 @@ On macOS (arm64, Xcode Command Line Tools installed):
 
 ```sh
 bash scripts/build-macos.sh dist
+# Or specify an explicit release version:
+bash scripts/build-macos.sh dist 2.2.0
 ```
 
-This runs the Clang C++20 ASan/UBSan test suite, compiles arm64 bundles with `-Wall -Wextra -Werror -fobjc-arc`, verifies `plutil -lint`, zero `IOBluetooth` linkage, and `codesign --verify --deep --strict`, and packages `.tar.gz` archives plus `SHA256SUMS` in `dist/`.
+This runs the Clang C++20 ASan/UBSan test suite, compiles arm64 bundles with `-Wall -Wextra -Werror -fobjc-arc`, verifies `plutil -lint`, zero `IOBluetooth` linkage, and `codesign --verify --deep --strict`, and packages the drag-to-Applications `.dmg` installer, `.zip`, `.tar.gz` archives, and `SHA256SUMS.txt` in `dist/`.
 
 ## License
 
