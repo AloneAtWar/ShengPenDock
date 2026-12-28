@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Comprehensive host unit tests for ShengPenDockCore.h and
-// ShengPenSettingsCore.h (v3.0.1: Profile store CRUD + v2->v3 migration,
-// unified 3-key short/long press state machine, Focus air-mouse default-OFF
-// suppression, 80 ms HID key isolation, AXRole/Bundle smart scroll bypass,
-// continuous scroll & momentum phase balance, button impulse & held glide
-// with native momentum handoff, B2-2 stray-move guard, and allowlisted
-// kernel sysctl diff batch builder).
+// ShengPenSettingsCore.h (v1.0.0: Profile store CRUD + v2->v3 migration,
+// unified 3-key short/long press state machine, discrete vs continuous long=NONE
+// semantics, Focus air-mouse visual cursor anchor freeze, 80 ms HID key
+// isolation, AXRole/Bundle smart scroll bypass, continuous scroll & momentum
+// phase balance, button impulse & held glide with native momentum handoff,
+// B2-2 stray-move guard, and allowlisted kernel sysctl diff batch builder).
 
 #include <cassert>
 #include <cmath>
@@ -593,13 +593,17 @@ static void test_v3_unified_3key_short_long_press() {
     assert(out.cmd == SHENG_KEY_CMD_STOP_GLIDE_HOLD && out.action == SHENG_ACT_SCROLL_DOWN);
     assert(out.cancelTimer == 0u && ke.slots[SHENG_PEN_KEY_LOWER].active == 0u);
 
-    // 2. Zero-latency 0 ms discrete action when longAction == NONE (drawing Lower = UNDO)
+    // 2. Discrete action when longAction == NONE (drawing Lower = UNDO):
+    //    arms timer on KeyDown; quick tap (< longPressMs) fires UNDO on KeyUp;
+    //    holding >= longPressMs silently does nothing!
     ShengPenProfile drw;
     sheng_pen_profile_init_drawing(&drw);
     sheng_pen_key_engine_on_down(&ke, &drw, SHENG_PEN_KEY_LOWER, 0, 2000ull, &out);
-    assert(out.startTimer == 0u && out.cmd == SHENG_KEY_CMD_FIRE_DISCRETE && out.action == SHENG_ACT_UNDO);
+    assert(out.startTimer == 1u && out.timerDelayMs == 420u && out.cmd == SHENG_KEY_CMD_NONE);
+    assert(ke.slots[SHENG_PEN_KEY_LOWER].active == 1u);
     sheng_pen_key_engine_on_up(&ke, &drw, SHENG_PEN_KEY_LOWER, 2100ull, &out);
-    assert(out.cmd == SHENG_KEY_CMD_NONE); // never double fires on release!
+    assert(out.cancelTimer == 1u && out.cmd == SHENG_KEY_CMD_FIRE_DISCRETE && out.action == SHENG_ACT_UNDO);
+    assert(ke.slots[SHENG_PEN_KEY_LOWER].active == 0u);
 
     // 3. Long press armed (tablet Focus: Short = SWITCH_PROFILE_NEXT, Long = SCREENSHOT, 420 ms)
     sheng_pen_key_engine_on_down(&ke, &p, SHENG_PEN_KEY_FOCUS, 0, 3000ull, &out);
@@ -1185,14 +1189,15 @@ static void test_v3_h1_utf8_truncation_safety() {
 }
 
 static void test_v3_h2_0ms_profile_switch_preserves_correlator_and_b21() {
-    // Profile A: Lower (0x4E) has 0ms instant SWITCH_PROFILE_TARGET -> Profile B (long = NONE)
-    // Profile B: Lower (0x4E) has NONE / NONE (unbound in destination profile!)
+    // Profile A: Lower (0x4E) has longAction = SWITCH_PROFILE_TARGET -> Profile B
+    // (fires mid-hold on timer while button is STILL physically held!).
+    // Profile B: Lower (0x4E) has NONE / NONE (unbound in destination profile!).
     ShengPenProfile profA, profB;
     sheng_pen_profile_init_tablet(&profA);
-    profA.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_SWITCH_PROFILE_TARGET;
-    sheng_pen_copy_str(profA.keys[SHENG_PEN_KEY_LOWER].shortTargetProfileId,
-                       sizeof(profA.keys[SHENG_PEN_KEY_LOWER].shortTargetProfileId), "drawing");
-    profA.keys[SHENG_PEN_KEY_LOWER].longAction = SHENG_ACT_NONE;
+    profA.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_UNDO;
+    profA.keys[SHENG_PEN_KEY_LOWER].longAction  = SHENG_ACT_SWITCH_PROFILE_TARGET;
+    sheng_pen_copy_str(profA.keys[SHENG_PEN_KEY_LOWER].longTargetProfileId,
+                       sizeof(profA.keys[SHENG_PEN_KEY_LOWER].longTargetProfileId), "drawing");
 
     sheng_pen_profile_init_drawing(&profB);
     profB.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_NONE;
@@ -1204,14 +1209,19 @@ static void test_v3_h2_0ms_profile_switch_preserves_correlator_and_b21() {
     sheng_pen_key_engine_init(&ke);
     ShengPenKeyEngineOutput kOut;
 
-    // 1. Focus Pen Lower KeyDown arrives in Profile A -> matched & fires 0ms SWITCH_PROFILE_TARGET
+    // 1. Focus Pen Lower KeyDown arrives in Profile A -> matched & arms long-press timer
     sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_LOWER, 1, 1000ull);
     assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 1005ull) == 1);
     assert(sheng_pen_key_correlator_is_slot_intercepted(&corr, SHENG_PEN_KEY_LOWER) == 1);
     sheng_pen_key_engine_on_down(&ke, &profA, SHENG_PEN_KEY_LOWER, 0, 1005ull, &kOut);
+    assert(kOut.startTimer == 1u && kOut.cmd == SHENG_KEY_CMD_NONE);
+    const uint64_t gSwitch = kOut.timerGeneration;
+
+    // Long-press timer fires at t=1425ms while button is STILL physically held -> SWITCH_PROFILE_TARGET
+    sheng_pen_key_engine_on_timer(&ke, &profA, SHENG_PEN_KEY_LOWER, gSwitch, &kOut);
     assert(kOut.cmd == SHENG_KEY_CMD_FIRE_DISCRETE && kOut.action == SHENG_ACT_SWITCH_PROFILE_TARGET);
 
-    // 2. Profile switches asynchronously at t=1006ms while button is STILL physically held!
+    // 2. Profile switches asynchronously at t=1426ms while button is STILL physically held!
     //    Key engine resets cleanly, while correlator MUST NOT be wiped (H-2 fix).
     uint8_t cTimers = 0u, sGlide = 0u, sHold = 0u;
     sheng_pen_key_engine_reset_all(&ke, &cTimers, &sGlide, &sHold);
@@ -1219,20 +1229,20 @@ static void test_v3_h2_0ms_profile_switch_preserves_correlator_and_b21() {
 
     // 3. Held auto-repeat in Profile B (where Lower is NONE!) MUST still be matched & swallowed
     assert(sheng_pen_key_correlator_is_slot_intercepted(&corr, SHENG_PEN_KEY_LOWER) == 1);
-    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 1, 1400ull) == 1);
-    sheng_pen_key_engine_on_down(&ke, &profB, SHENG_PEN_KEY_LOWER, 1, 1400ull, &kOut);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 1, 1600ull) == 1);
+    sheng_pen_key_engine_on_down(&ke, &profB, SHENG_PEN_KEY_LOWER, 1, 1600ull, &kOut);
     assert(kOut.cmd == SHENG_KEY_CMD_NONE);
 
-    // 4. Physical KeyUp arrives at t=1450ms -> MUST match correlator (so B2-1 r2 baseline resync runs!)
+    // 4. Physical KeyUp arrives at t=1650ms -> MUST match correlator (so B2-1 r2 baseline resync runs!)
     //    and clear cgInterceptedActive[LOWER] back to 0!
-    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 1450ull) == 1);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 1650ull) == 1);
     assert(sheng_pen_key_correlator_is_slot_intercepted(&corr, SHENG_PEN_KEY_LOWER) == 0);
-    sheng_pen_key_engine_on_up(&ke, &profB, SHENG_PEN_KEY_LOWER, 1450ull, &kOut);
+    sheng_pen_key_engine_on_up(&ke, &profB, SHENG_PEN_KEY_LOWER, 1650ull, &kOut);
     assert(kOut.cmd == SHENG_KEY_CMD_NONE);
 
     // 5. Subsequent Xiaomi Magnetic Keyboard PageDown (no pen HID report) MUST NOT be hijacked!
-    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 1500ull) == 0);
-    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 1540ull) == 0);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 1700ull) == 0);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 1740ull) == 0);
 
     printf("[PASS] test_v3_h2_0ms_profile_switch_preserves_correlator_and_b21\n");
 }
@@ -1589,6 +1599,183 @@ static void test_v301_button_glide_phase_balance_fuzz() {
     printf("[PASS] test_v301_button_glide_phase_balance_fuzz (20,000 steps, 0 imbalances)\n");
 }
 
+// ============================================================================
+// v1.0.0 Regression Tests (Discrete long=NONE & Visual Air-Mouse Cursor Freeze)
+// ============================================================================
+
+static void test_v100_discrete_vs_continuous_long_none_behavior() {
+    // 1. Exhaustively verify sheng_pen_action_is_continuous across all 17 actions
+    for (int a = 0; a < (int)SHENG_ACT_COUNT; ++a) {
+        const int expected = (a == SHENG_ACT_SCROLL_DOWN ||
+                              a == SHENG_ACT_SCROLL_UP ||
+                              a == SHENG_ACT_HOLD_SCROLL) ? 1 : 0;
+        assert(sheng_pen_action_is_continuous((uint8_t)a) == expected);
+    }
+
+    ShengPenProfile p;
+    sheng_pen_profile_init_tablet(&p);
+    p.longPressMs = 420u;
+    p.keys[SHENG_PEN_KEY_FOCUS].shortAction = SHENG_ACT_SWITCH_PROFILE_NEXT;
+    p.keys[SHENG_PEN_KEY_FOCUS].longAction  = SHENG_ACT_NONE;
+
+    ShengPenKeyEngine ke;
+    sheng_pen_key_engine_init(&ke);
+    ShengPenKeyEngineOutput out;
+
+    // 2. Discrete short=SWITCH_PROFILE_NEXT + long=NONE:
+    //    (a) Tap (< longPressMs) -> fires SWITCH_PROFILE_NEXT on KeyUp
+    sheng_pen_key_engine_on_down(&ke, &p, SHENG_PEN_KEY_FOCUS, 0, 1000ull, &out);
+    assert(out.startTimer == 1u && out.timerDelayMs == 420u && out.cmd == SHENG_KEY_CMD_NONE);
+    assert(ke.slots[SHENG_PEN_KEY_FOCUS].active == 1u);
+    const uint64_t gTap = out.timerGeneration;
+    sheng_pen_key_engine_on_up(&ke, &p, SHENG_PEN_KEY_FOCUS, 1250ull, &out);
+    assert(out.cancelTimer == 1u && out.cmd == SHENG_KEY_CMD_FIRE_DISCRETE);
+    assert(out.action == SHENG_ACT_SWITCH_PROFILE_NEXT);
+    assert(ke.slots[SHENG_PEN_KEY_FOCUS].active == 0u);
+    // Stale timer after tap release must be ignored
+    sheng_pen_key_engine_on_timer(&ke, &p, SHENG_PEN_KEY_FOCUS, gTap, &out);
+    assert(out.cmd == SHENG_KEY_CMD_NONE);
+
+    //    (b) Hold (>= longPressMs, normal timer fire) -> timer emits NONE, slot.active stays 1,
+    //        and KeyUp emits NONE (does NOT switch profile!)
+    sheng_pen_key_engine_on_down(&ke, &p, SHENG_PEN_KEY_FOCUS, 0, 2000ull, &out);
+    assert(out.startTimer == 1u && out.cmd == SHENG_KEY_CMD_NONE);
+    assert(ke.slots[SHENG_PEN_KEY_FOCUS].active == 1u);
+    const uint64_t gHold = out.timerGeneration;
+    sheng_pen_key_engine_on_timer(&ke, &p, SHENG_PEN_KEY_FOCUS, gHold, &out);
+    assert(out.cmd == SHENG_KEY_CMD_NONE);
+    assert(ke.slots[SHENG_PEN_KEY_FOCUS].active == 1u && ke.slots[SHENG_PEN_KEY_FOCUS].longFired == 1u);
+    // Auto-repeat while held does nothing and keeps active=1
+    sheng_pen_key_engine_on_down(&ke, &p, SHENG_PEN_KEY_FOCUS, 1, 2500ull, &out);
+    assert(out.cmd == SHENG_KEY_CMD_NONE && ke.slots[SHENG_PEN_KEY_FOCUS].active == 1u);
+    // Release after long hold -> cancels cleanly with NONE (never switches profile!)
+    sheng_pen_key_engine_on_up(&ke, &p, SHENG_PEN_KEY_FOCUS, 2900ull, &out);
+    assert(out.cancelTimer == 1u && out.cmd == SHENG_KEY_CMD_NONE);
+    assert(ke.slots[SHENG_PEN_KEY_FOCUS].active == 0u);
+
+    //    (c) Timer-race hold (held >= longPressMs released before timer callback fires) ->
+    //        KeyUp MUST STILL emit NONE (never fall back to shortAction!)
+    sheng_pen_key_engine_on_down(&ke, &p, SHENG_PEN_KEY_FOCUS, 0, 3000ull, &out);
+    assert(out.startTimer == 1u && out.cmd == SHENG_KEY_CMD_NONE);
+    sheng_pen_key_engine_on_up(&ke, &p, SHENG_PEN_KEY_FOCUS, 3420ull, &out);
+    assert(out.cancelTimer == 1u && out.cmd == SHENG_KEY_CMD_NONE);
+    assert(ke.slots[SHENG_PEN_KEY_FOCUS].active == 0u);
+
+    // 3. Continuous short=SCROLL_DOWN + long=NONE -> 0 ms instant START_GLIDE_HOLD on KeyDown,
+    //    balanced STOP_GLIDE_HOLD on KeyUp + momentum glide handoff!
+    sheng_pen_key_engine_on_down(&ke, &p, SHENG_PEN_KEY_LOWER, 0, 4000ull, &out);
+    assert(out.startTimer == 0u && out.cmd == SHENG_KEY_CMD_START_GLIDE_HOLD);
+    assert(out.action == SHENG_ACT_SCROLL_DOWN && ke.slots[SHENG_PEN_KEY_LOWER].active == 1u);
+    ShengPenButtonGlide g;
+    sheng_pen_btn_glide_init(&g);
+    ShengPenButtonGlideOutput gOut;
+    sheng_pen_btn_glide_start_hold(&g, 1, p.scrollSpeed, 4000ull, &gOut);
+    assert(gOut.emitScroll == 1u && gOut.scrollPhase == SHENG_SCROLL_PHASE_BEGAN);
+    sheng_pen_key_engine_on_up(&ke, &p, SHENG_PEN_KEY_LOWER, 4120ull, &out);
+    assert(out.cancelTimer == 0u && out.cmd == SHENG_KEY_CMD_STOP_GLIDE_HOLD);
+    sheng_pen_btn_glide_stop_hold_for_dir(&g, 1, 4120ull, &gOut);
+    assert(gOut.emitScroll == 1u && gOut.scrollPhase == SHENG_SCROLL_PHASE_ENDED && g.active == 1u);
+
+    //    Continuous short=HOLD_SCROLL + long=NONE -> 0 ms instant START_HOLD_SCROLL
+    p.keys[SHENG_PEN_KEY_UPPER].shortAction = SHENG_ACT_HOLD_SCROLL;
+    p.keys[SHENG_PEN_KEY_UPPER].longAction  = SHENG_ACT_NONE;
+    sheng_pen_key_engine_on_down(&ke, &p, SHENG_PEN_KEY_UPPER, 0, 5000ull, &out);
+    assert(out.startTimer == 0u && out.cmd == SHENG_KEY_CMD_START_HOLD_SCROLL);
+    assert(sheng_pen_key_engine_is_hold_scroll_active(&ke) == 1);
+    sheng_pen_key_engine_on_up(&ke, &p, SHENG_PEN_KEY_UPPER, 5400ull, &out);
+    assert(out.cancelTimer == 0u && out.cmd == SHENG_KEY_CMD_STOP_HOLD_SCROLL);
+    assert(sheng_pen_key_engine_is_hold_scroll_active(&ke) == 0);
+
+    // 4. Case 3: short=NONE + long=NONE on Focus key -> tracks slot.active = 1 during hold
+    //    so air-mouse suppression still knows Focus key is held, cleans up on KeyUp with NONE
+    p.keys[SHENG_PEN_KEY_FOCUS].shortAction = SHENG_ACT_NONE;
+    p.keys[SHENG_PEN_KEY_FOCUS].longAction  = SHENG_ACT_NONE;
+    sheng_pen_key_engine_on_down(&ke, &p, SHENG_PEN_KEY_FOCUS, 0, 6000ull, &out);
+    assert(out.startTimer == 0u && out.cmd == SHENG_KEY_CMD_NONE);
+    assert(ke.slots[SHENG_PEN_KEY_FOCUS].active == 1u);
+    sheng_pen_key_engine_on_up(&ke, &p, SHENG_PEN_KEY_FOCUS, 6800ull, &out);
+    assert(out.cancelTimer == 0u && out.cmd == SHENG_KEY_CMD_NONE);
+    assert(ke.slots[SHENG_PEN_KEY_FOCUS].active == 0u);
+
+    printf("[PASS] test_v100_discrete_vs_continuous_long_none_behavior\n");
+}
+
+static void test_v100_air_mouse_cursor_anchor_and_warp_filter() {
+    const uint64_t t0 = 20000000000ull; // 20s in ns
+    ShengPenAirMouseAnchor anchor;
+    sheng_pen_air_mouse_anchor_reset(&anchor);
+    ShengPenAirMouseFilterOutput out;
+
+    // 1. No prior normal position: first suppressed move latches pre-delta (loc - delta)
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0, 0ull, 512.0, 296.0, 12, -4, &out);
+    assert(out.suppress == 1u && out.warp == 1u);
+    assert(fabs(out.warpX - 500.0) < 1e-9 && fabs(out.warpY - 300.0) < 1e-9);
+    assert(anchor.anchorLatched == 1u && anchor.hasLastNormal == 0u);
+
+    // Subsequent air-mouse waves warp back to the EXACT same latched anchor (500, 300)
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 8000000ull, 0ull, 540.0, 280.0, 28, -16, &out);
+    assert(out.suppress == 1u && out.warp == 1u);
+    assert(fabs(out.warpX - 500.0) < 1e-9 && fabs(out.warpY - 300.0) < 1e-9);
+
+    // 2. Normal trackpad move (Focus not held & air-mouse quiet) clears anchor and records lastNormal
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 0, t0 + 200000000ull, 0ull, 720.5, 410.25, 5, 3, &out);
+    assert(out.suppress == 0u && out.warp == 0u);
+    assert(anchor.anchorLatched == 0u && anchor.hasLastNormal == 1u);
+    assert(fabs(anchor.lastNormalX - 720.5) < 1e-9 && fabs(anchor.lastNormalY - 410.25) < 1e-9);
+
+    // 3. New suppression episode latches lastNormal (720.5, 410.25) even if delta is rounded/zero
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 0, t0 + 300000000ull, t0 + 295000000ull,
+                                    735.0, 398.0, 14, -12, &out);
+    assert(out.suppress == 1u && out.warp == 1u);
+    assert(fabs(out.warpX - 720.5) < 1e-9 && fabs(out.warpY - 410.25) < 1e-9);
+    // Repeated suppression keeps warping to (720.5, 410.25) without mutating lastNormal
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 310000000ull, t0 + 308000000ull,
+                                    760.0, 380.0, 25, -18, &out);
+    assert(out.suppress == 1u && out.warp == 1u);
+    assert(fabs(out.warpX - 720.5) < 1e-9 && fabs(out.warpY - 410.25) < 1e-9);
+    assert(fabs(anchor.lastNormalX - 720.5) < 1e-9 && fabs(anchor.lastNormalY - 410.25) < 1e-9);
+
+    // 4. Toggling enableFocusAirMouse = 1 immediately clears anchor and passes through at 0 ms!
+    sheng_pen_air_mouse_filter_step(&anchor, 1, 0, 0, 1, t0 + 320000000ull, t0 + 320000000ull,
+                                    800.0, 450.0, 10, 10, &out);
+    assert(out.suppress == 0u && out.warp == 0u && anchor.anchorLatched == 0u);
+    assert(fabs(anchor.lastNormalX - 800.0) < 1e-9 && fabs(anchor.lastNormalY - 450.0) < 1e-9);
+
+    // 5. Stylus touching screen (penTipDown = 1) NEVER warps or suppresses and clears latch!
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 400000000ull, 0ull, 810.0, 460.0, 10, 10, &out);
+    assert(out.suppress == 1u && anchor.anchorLatched == 1u);
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 1, 1, t0 + 408000000ull, t0 + 408000000ull,
+                                    825.0, 470.0, 15, 10, &out);
+    assert(out.suppress == 0u && out.warp == 0u && anchor.anchorLatched == 0u);
+
+    // 6. Tablet-point hover (isTabletPoint = 1) NEVER warps or suppresses!
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 1, 0, 1, t0 + 416000000ull, t0 + 416000000ull,
+                                    840.0, 480.0, 15, 10, &out);
+    assert(out.suppress == 0u && out.warp == 0u && anchor.anchorLatched == 0u);
+
+    // 7. After > 80ms air-mouse quiet with Focus not held -> trackpad passes through untouched!
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 0,
+                                    t0 + 500000000ull,
+                                    t0 + 500000000ull - SHENG_PEN_AIR_MOUSE_SUPPRESS_NS - 1ull,
+                                    900.0, 500.0, 60, 20, &out);
+    assert(out.suppress == 0u && out.warp == 0u && anchor.anchorLatched == 0u);
+
+    // 8. Clear-latch helper preserves lastNormal while releasing active warp lock
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 600000000ull, 0ull, 912.0, 512.0, 12, 12, &out);
+    assert(out.suppress == 1u && anchor.anchorLatched == 1u);
+    sheng_pen_air_mouse_anchor_clear_latch(&anchor);
+    assert(anchor.anchorLatched == 0u && anchor.hasLastNormal == 1u);
+    assert(fabs(anchor.lastNormalX - 900.0) < 1e-9 && fabs(anchor.lastNormalY - 500.0) < 1e-9);
+
+    // 9. Non-finite coordinates are safely guarded (never emit NaN warp targets)
+    sheng_pen_air_mouse_anchor_reset(&anchor);
+    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 700000000ull, 0ull,
+                                    NAN, 100.0, 5, 5, &out);
+    assert(out.suppress == 1u && out.warp == 0u && anchor.anchorLatched == 0u);
+
+    printf("[PASS] test_v100_air_mouse_cursor_anchor_and_warp_filter\n");
+}
+
 int main() {
     test_mac_codec();
     test_kernel_diag_parser();
@@ -1615,6 +1802,8 @@ int main() {
     test_v301_defaults_and_sysctl_bounds();
     test_v301_proximity_leave_and_b22_stray_move_guard();
     test_v301_button_glide_phase_balance_fuzz();
-    printf("ALL SHENG PEN DOCK + SETTINGS CORE v3.0.1 TESTS PASSED (25/25)\n");
+    test_v100_discrete_vs_continuous_long_none_behavior();
+    test_v100_air_mouse_cursor_anchor_and_warp_filter();
+    printf("ALL SHENG PEN DOCK + SETTINGS CORE v1.0.0 TESTS PASSED (27/27)\n");
     return 0;
 }

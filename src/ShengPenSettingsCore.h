@@ -5,8 +5,9 @@
 // classifier, AXRole/Bundle smart drag scroll bypass, continuous scroll &
 // momentum phase state machine, sliding-window velocity estimator, post-scroll
 // refractory filter, proximity-leave recovery, double-click tracker, continuous
-// & impulse button smooth-scroll glide, and allowlisted kernel sysctl diff/batch
-// builder for ShengPenDock.app v3.0.1 (Xiaomi Focus Pen 1st-Gen M80p on
+// & impulse button smooth-scroll glide, Focus air-mouse visual cursor anchor
+// freeze, and allowlisted kernel sysctl diff/batch builder for
+// ShengPenDock.app v1.0.0 (Xiaomi Focus Pen 1st-Gen M80p on
 // UniXNU-sheng macOS 27.3).
 // Zero macOS framework dependencies; exhaustively host-tested under ASan/UBSan.
 #ifndef SHENG_PEN_SETTINGS_CORE_H
@@ -413,6 +414,22 @@ typedef struct {
     ShengPenKernelFeelConfig latestTarget;
 } ShengPenSysctlCoalescer;
 
+typedef struct {
+    uint8_t hasLastNormal;
+    double  lastNormalX;
+    double  lastNormalY;
+    uint8_t anchorLatched;
+    double  anchorX;
+    double  anchorY;
+} ShengPenAirMouseAnchor;
+
+typedef struct {
+    uint8_t suppress;
+    uint8_t warp;
+    double  warpX;
+    double  warpY;
+} ShengPenAirMouseFilterOutput;
+
 // ============================================================================
 // Primitive Helpers (UTF-8 Boundary-Safe Copy & Clamping)
 // ============================================================================
@@ -500,6 +517,16 @@ static inline ShengPenScrollMode sheng_pen_sanitize_scroll_mode(int raw) {
 
 static inline int sheng_pen_action_is_scroll_glide(ShengPenAction act) {
     return (act == SHENG_ACT_SCROLL_DOWN || act == SHENG_ACT_SCROLL_UP) ? 1 : 0;
+}
+
+// Returns 1 ONLY for continuous hold-while-pressed actions (SCROLL_DOWN,
+// SCROLL_UP, HOLD_SCROLL). All discrete actions return 0 so they distinguish
+// short press (< longPressMs) vs long press (>= longPressMs) even when
+// longAction == SHENG_ACT_NONE.
+static inline int sheng_pen_action_is_continuous(uint8_t action) {
+    return (action == (uint8_t)SHENG_ACT_SCROLL_DOWN ||
+            action == (uint8_t)SHENG_ACT_SCROLL_UP ||
+            action == (uint8_t)SHENG_ACT_HOLD_SCROLL) ? 1 : 0;
 }
 
 static inline int sheng_pen_key_binding_is_active(const ShengPenKeyBinding *b) {
@@ -1149,10 +1176,6 @@ static inline void sheng_pen_key_engine_on_down(ShengPenKeyEngine *eng,
     }
 
     const ShengPenKeyBinding *b = &profile->keys[slot];
-    if (!sheng_pen_key_binding_is_active(b)) {
-        if (out) *out = res;
-        return;
-    }
 
     st->active = 1u;
     st->longFired = 0u;
@@ -1162,8 +1185,19 @@ static inline void sheng_pen_key_engine_on_down(ShengPenKeyEngine *eng,
     st->downMs = now_ms;
     st->generation++;
 
-    if (b->longAction == SHENG_ACT_NONE) {
-        // Zero-latency path: fire shortAction immediately at 0 ms on KeyDown!
+    // Case 3 (shortAction == NONE && longAction == NONE):
+    // Track slot.active = 1 during physical hold (so Focus key hold still
+    // informs air-mouse suppression and B2-1 r2 resync), emitting NONE.
+    if (b->shortAction == SHENG_ACT_NONE && b->longAction == SHENG_ACT_NONE) {
+        st->instantFired = 1u;
+        if (out) *out = res;
+        return;
+    }
+
+    // Case 1 (longAction == NONE && continuous shortAction):
+    // Zero-latency 0 ms instant fire on KeyDown for continuous scroll / hold-scroll.
+    if (b->longAction == SHENG_ACT_NONE &&
+        sheng_pen_action_is_continuous((uint8_t)b->shortAction)) {
         st->instantFired = 1u;
         res.action = b->shortAction;
         sheng_pen_copy_str(res.targetProfileId, sizeof(res.targetProfileId), b->shortTargetProfileId);
@@ -1172,15 +1206,15 @@ static inline void sheng_pen_key_engine_on_down(ShengPenKeyEngine *eng,
             st->continuousActive = 1u;
             st->activeContinuousAction = b->shortAction;
             res.cmd = SHENG_KEY_CMD_START_GLIDE_HOLD;
-        } else if (b->shortAction == SHENG_ACT_HOLD_SCROLL) {
+        } else {
             st->continuousActive = 1u;
             st->activeContinuousAction = SHENG_ACT_HOLD_SCROLL;
             res.cmd = SHENG_KEY_CMD_START_HOLD_SCROLL;
-        } else {
-            res.cmd = SHENG_KEY_CMD_FIRE_DISCRETE;
         }
     } else {
-        // Long press configured: arm timer for profile->longPressMs
+        // Case 2 (longAction != NONE OR discrete shortAction with longAction == NONE):
+        // Arm long-press timer for profile->longPressMs. If held >= longPressMs
+        // with longAction == NONE, timer silently cancels the pending short press.
         res.startTimer = 1u;
         res.timerGeneration = st->generation;
         res.timerDelayMs = sheng_pen_clamp_u32(
@@ -1289,17 +1323,20 @@ static inline void sheng_pen_key_engine_on_up(ShengPenKeyEngine *eng,
     const uint32_t threshold = sheng_pen_clamp_u32(
         profile->longPressMs, SHENG_PEN_LONG_PRESS_MIN_MS, SHENG_PEN_LONG_PRESS_MAX_MS);
 
-    if (held_ms >= (uint64_t)threshold && b->longAction != SHENG_ACT_NONE) {
-        // Delayed timer race: key was held >= longPressMs before release
-        res.action = b->longAction;
-        sheng_pen_copy_str(res.targetProfileId, sizeof(res.targetProfileId), b->longTargetProfileId);
-        if (sheng_pen_action_is_scroll_glide(b->longAction)) {
-            // Fire a crisp single smooth impulse so it never stays stuck after KeyUp
-            res.cmd = SHENG_KEY_CMD_FIRE_GLIDE_IMPULSE;
-        } else if (b->longAction == SHENG_ACT_HOLD_SCROLL) {
-            res.cmd = SHENG_KEY_CMD_NONE;
-        } else {
-            res.cmd = SHENG_KEY_CMD_FIRE_DISCRETE;
+    if (held_ms >= (uint64_t)threshold) {
+        // Delayed timer race: key was held >= longPressMs before release.
+        // When longAction == NONE, silently do nothing (never fall back to shortAction!).
+        if (b->longAction != SHENG_ACT_NONE) {
+            res.action = b->longAction;
+            sheng_pen_copy_str(res.targetProfileId, sizeof(res.targetProfileId), b->longTargetProfileId);
+            if (sheng_pen_action_is_scroll_glide(b->longAction)) {
+                // Fire a crisp single smooth impulse so it never stays stuck after KeyUp
+                res.cmd = SHENG_KEY_CMD_FIRE_GLIDE_IMPULSE;
+            } else if (b->longAction == SHENG_ACT_HOLD_SCROLL) {
+                res.cmd = SHENG_KEY_CMD_NONE;
+            } else {
+                res.cmd = SHENG_KEY_CMD_FIRE_DISCRETE;
+            }
         }
     } else if (b->shortAction != SHENG_ACT_NONE) {
         // Short press released before longPressMs
@@ -1374,6 +1411,108 @@ static inline int sheng_pen_should_suppress_air_mouse(int enable_focus_air_mouse
         return 1;
     }
     return 0;
+}
+
+static inline void sheng_pen_air_mouse_anchor_reset(ShengPenAirMouseAnchor *anchor) {
+    if (!anchor) return;
+    memset(anchor, 0, sizeof(*anchor));
+}
+
+static inline void sheng_pen_air_mouse_anchor_clear_latch(ShengPenAirMouseAnchor *anchor) {
+    if (!anchor) return;
+    anchor->anchorLatched = 0u;
+    anchor->anchorX = 0.0;
+    anchor->anchorY = 0.0;
+}
+
+static inline void sheng_pen_air_mouse_anchor_record_normal(ShengPenAirMouseAnchor *anchor,
+                                                            double x,
+                                                            double y) {
+    if (!anchor) return;
+    anchor->anchorLatched = 0u;
+    anchor->anchorX = 0.0;
+    anchor->anchorY = 0.0;
+    if (isfinite(x) && isfinite(y)) {
+        anchor->hasLastNormal = 1u;
+        anchor->lastNormalX = x;
+        anchor->lastNormalY = y;
+    }
+}
+
+// Evaluate one kCGEventMouseMoved against the Focus Air-Mouse suppression filter
+// and maintain the exact pre-movement cursor anchor so macOS WindowServer can
+// visually freeze the hardware cursor via CGWarpMouseCursorPosition(anchor).
+static inline void sheng_pen_air_mouse_filter_step(ShengPenAirMouseAnchor *anchor,
+                                                   int enable_focus_air_mouse,
+                                                   int is_tablet_point_event,
+                                                   int pen_touching_screen,
+                                                   int focus_key_held,
+                                                   uint64_t now_ns,
+                                                   uint64_t last_pen_air_mouse_ns,
+                                                   double loc_x,
+                                                   double loc_y,
+                                                   int64_t delta_x,
+                                                   int64_t delta_y,
+                                                   ShengPenAirMouseFilterOutput *out) {
+    ShengPenAirMouseFilterOutput res;
+    memset(&res, 0, sizeof(res));
+
+    const int suppress = sheng_pen_should_suppress_air_mouse(
+        enable_focus_air_mouse,
+        is_tablet_point_event,
+        pen_touching_screen,
+        focus_key_held,
+        now_ns,
+        last_pen_air_mouse_ns);
+
+    if (!suppress) {
+        if (anchor) {
+            sheng_pen_air_mouse_anchor_record_normal(anchor, loc_x, loc_y);
+        }
+        if (out) *out = res;
+        return;
+    }
+
+    res.suppress = 1u;
+    if (anchor) {
+        if (!anchor->anchorLatched) {
+            double ax = loc_x;
+            double ay = loc_y;
+            if (anchor->hasLastNormal &&
+                isfinite(anchor->lastNormalX) &&
+                isfinite(anchor->lastNormalY)) {
+                ax = anchor->lastNormalX;
+                ay = anchor->lastNormalY;
+            } else if (isfinite(loc_x) && isfinite(loc_y)) {
+                const double pre_x = loc_x - (double)delta_x;
+                const double pre_y = loc_y - (double)delta_y;
+                if (isfinite(pre_x) && isfinite(pre_y)) {
+                    ax = pre_x;
+                    ay = pre_y;
+                }
+            }
+            if (isfinite(ax) && isfinite(ay)) {
+                anchor->anchorLatched = 1u;
+                anchor->anchorX = ax;
+                anchor->anchorY = ay;
+            }
+        }
+        if (anchor->anchorLatched &&
+            isfinite(anchor->anchorX) &&
+            isfinite(anchor->anchorY)) {
+            res.warp = 1u;
+            res.warpX = anchor->anchorX;
+            res.warpY = anchor->anchorY;
+        }
+    } else if (isfinite(loc_x) && isfinite(loc_y)) {
+        const double pre_x = loc_x - (double)delta_x;
+        const double pre_y = loc_y - (double)delta_y;
+        res.warp = 1u;
+        res.warpX = isfinite(pre_x) ? pre_x : loc_x;
+        res.warpY = isfinite(pre_y) ? pre_y : loc_y;
+    }
+
+    if (out) *out = res;
 }
 
 // ============================================================================
