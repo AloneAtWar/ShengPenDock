@@ -643,6 +643,20 @@ static inline int sheng_pen_profile_needs_event_tap(const ShengPenProfile *p) {
     return (sheng_pen_profile_needs_mouse_tap(p) || sheng_pen_profile_needs_key_tap(p)) ? 1 : 0;
 }
 
+// Returns 1 when a profile switch or in-place profile edit changes scrollMode,
+// mouse-tap necessity, or HOLD_SCROLL binding and must cancel active scroll /
+// glide / hold-scroll state with balanced ENDED phases before tap reconfiguration.
+static inline int sheng_pen_profile_update_needs_scroll_reset(const ShengPenProfile *prev,
+                                                              const ShengPenProfile *next,
+                                                              int profile_switched) {
+    if (profile_switched) return 1;
+    if (!prev || !next) return 1;
+    if (prev->scrollMode != next->scrollMode) return 1;
+    if (sheng_pen_profile_needs_mouse_tap(prev) != sheng_pen_profile_needs_mouse_tap(next)) return 1;
+    if (sheng_pen_profile_has_hold_scroll_button(prev) != sheng_pen_profile_has_hold_scroll_button(next)) return 1;
+    return 0;
+}
+
 static inline int sheng_pen_store_find_index(const ShengPenProfileStore *store, const char *id) {
     if (!store || !id || !id[0]) return -1;
     const uint32_t n = (store->count <= SHENG_PEN_MAX_PROFILES) ? store->count : SHENG_PEN_MAX_PROFILES;
@@ -1120,6 +1134,25 @@ static inline int sheng_pen_key_correlator_is_slot_intercepted(const ShengPenKey
                                                                ShengPenKeySlot slot) {
     if (!corr || slot <= SHENG_PEN_KEY_NONE || slot >= SHENG_PEN_KEY_SLOTS) return 0;
     return corr->cgInterceptedActive[slot] ? 1 : 0;
+}
+
+static inline int sheng_pen_key_correlator_has_any_intercepted(const ShengPenKeyCorrelator *corr) {
+    if (!corr) return 0;
+    for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+        if (corr->cgInterceptedActive[s]) return 1;
+    }
+    return 0;
+}
+
+// Returns 1 when dynamic CGEventTap mask reconfiguration or teardown must be
+// deferred until the in-flight physical pen key releases its paired KeyUp.
+// Guarantees KeyUp is never dropped, cgInterceptedActive never jams, and there
+// is zero tear-down/recreate gap during held-key profile switches.
+static inline int sheng_pen_should_defer_tap_reconfig(const ShengPenKeyCorrelator *corr,
+                                                      int tap_currently_running,
+                                                      int ax_trusted) {
+    if (!tap_currently_running || !ax_trusted) return 0;
+    return sheng_pen_key_correlator_has_any_intercepted(corr);
 }
 
 // ============================================================================
@@ -2702,6 +2735,20 @@ static inline int sheng_pen_json_parse_string(const char **pp, char *out, size_t
                     cp = (cp << 4) | (uint32_t)d;
                 }
                 p += 4;
+                if (cp >= 0xD800u && cp <= 0xDBFFu) {
+                    if (p[0] != '\\' || p[1] != 'u') return 0;
+                    uint32_t low = 0u;
+                    for (int i = 0; i < 4; ++i) {
+                        int d = sheng_pen_json_hex_digit(p[2 + i]);
+                        if (d < 0) return 0;
+                        low = (low << 4) | (uint32_t)d;
+                    }
+                    if (low < 0xDC00u || low > 0xDFFFu) return 0;
+                    p += 6;
+                    cp = 0x10000u + (((cp - 0xD800u) << 10) | (low - 0xDC00u));
+                } else if (cp >= 0xDC00u && cp <= 0xDFFFu) {
+                    return 0;
+                }
                 if (out && out_cap > 0u) {
                     sheng_pen_json_append_utf8(out, out_cap, &pos, cp);
                 }
@@ -2730,7 +2777,7 @@ static inline int sheng_pen_json_parse_number(const char **pp, double *out_val) 
     char *end = NULL;
     if (*p != '-' && (*p < '0' || *p > '9')) return 0;
     double v = strtod(p, &end);
-    if (!end || end == p) return 0;
+    if (!end || end == p || !isfinite(v)) return 0;
     if (out_val) *out_val = v;
     *pp = end;
     return 1;

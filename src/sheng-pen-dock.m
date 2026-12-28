@@ -1708,10 +1708,11 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (!profile) return;
     ShengPenProfile clean = *profile;
     sheng_pen_profile_sanitize(&clean);
-    BOOL modeChanged = (clean.scrollMode != _profile.scrollMode);
+    BOOL needsScrollReset = (sheng_pen_profile_update_needs_scroll_reset(
+        &_profile, &clean, profileSwitched ? 1 : 0) != 0);
     _profile = clean;
 
-    if (profileSwitched || modeChanged) {
+    if (needsScrollReset) {
         // H-2: Never wipe _correlator on profile switch so an in-flight physical pen
         // button hold (e.g. 0ms instant SWITCH_PROFILE_*) still pairs its KeyUp and
         // executes the B2-1 r2 baseline resync cleanly.
@@ -1775,8 +1776,28 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 - (void)syncRunningState {
+    BOOL axTrusted = AXIsProcessTrusted() ? YES : NO;
+    if (!axTrusted) {
+        [self stop];
+        return;
+    }
+
+    // H-1 / L-1: While any physical pen key is still held (cgInterceptedActive != 0),
+    // defer tap mask reconfiguration or teardown until the clearing KeyUp arrives.
+    // Mouse/scroll handling already uses the updated _profile immediately; keeping
+    // the existing key-capable tap and _hidManager alive ensures KeyUp is never
+    // dropped, _correlator never jams, and B2-1 r2 baseline resync always runs.
+    if (_eventTap != NULL) {
+        os_unfair_lock_lock(&_correlatorLock);
+        int deferReconfig = sheng_pen_should_defer_tap_reconfig(&_correlator, 1, 1);
+        os_unfair_lock_unlock(&_correlatorLock);
+        if (deferReconfig) {
+            return;
+        }
+    }
+
     CGEventMask desiredMask = [self desiredEventTapMask];
-    if (desiredMask == 0 || !AXIsProcessTrusted()) {
+    if (desiredMask == 0) {
         [self stop];
         return;
     }
@@ -1785,12 +1806,19 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         [self start];
         return;
     }
-    if (_activeTapMask != desiredMask) {
-        // Reconfigure tap mask cleanly when profile capabilities change (e.g.
-        // Tablet <-> Drawing mode) without wiping _correlator (preserves H-2).
+    CGEventMask prevMask = _activeTapMask;
+    if (prevMask != desiredMask) {
         if (![self installEventTapWithMask:desiredMask]) {
             [self stopHidManager];
             return;
+        }
+        // M-1: Refresh kernel r2 baseline when transitioning from mouse-only to
+        // key-enabled without live IOHIDManager delivery so prior pen presses
+        // never leave _lastKernelR2Count stale.
+        BOOL wasKeyTap = ((prevMask & CGEventMaskBit(kCGEventKeyDown)) != 0);
+        BOOL nowKeyTap = ((desiredMask & CGEventMaskBit(kCGEventKeyDown)) != 0);
+        if (!wasKeyTap && nowKeyTap && !atomic_load(&_hidEverDelivered)) {
+            [self refreshKernelR2BaselineNow];
         }
     }
     if (needsKeys) {
@@ -1805,7 +1833,9 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 - (void)retryHidManagerIfNeeded {
     if (!_eventTap || !CGPreflightListenEventAccess()) return;
     if (!sheng_pen_profile_needs_key_tap(&_profile)) {
-        [self stopHidManager];
+        if (![self hasAnyInterceptedKeySlot]) {
+            [self stopHidManager];
+        }
         return;
     }
     if (!_hidManager || !atomic_load(&_hidEverDelivered)) {
@@ -1887,6 +1917,9 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         _hidManager = NULL;
         IOHIDManagerCancel(mgr);
     }
+    // M-1: Clear _hidEverDelivered whenever IOHIDManager stops so kernel r2Count
+    // fallback remains available if Input Monitoring is revoked or HID reopens later.
+    atomic_store(&_hidEverDelivered, false);
 }
 
 - (void)start {
@@ -2100,6 +2133,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         ShengPenEventEngine *strongSelf = weakSelf;
         if (!strongSelf) return;
         [strongSelf cancelAllKeyTimersAndResetEngine:YES];
+        [strongSelf syncRunningState];
     });
 }
 
@@ -2462,16 +2496,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 - (BOOL)hasAnyInterceptedKeySlot {
-    BOOL active = NO;
     os_unfair_lock_lock(&_correlatorLock);
-    for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
-        if (_correlator.cgInterceptedActive[s]) {
-            active = YES;
-            break;
-        }
-    }
+    int active = sheng_pen_key_correlator_has_any_intercepted(&_correlator);
     os_unfair_lock_unlock(&_correlatorLock);
-    return active;
+    return active ? YES : NO;
 }
 
 - (void)refreshKernelR2BaselineNow {
@@ -2568,6 +2596,15 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         if (_eventTap) {
             CGEventTapEnable(_eventTap, true);
         }
+        if (_activeTapMask != [self desiredEventTapMask]) {
+            __weak ShengPenEventEngine *weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                ShengPenEventEngine *strongSelf = weakSelf;
+                if (strongSelf) {
+                    [strongSelf syncRunningState];
+                }
+            });
+        }
         return event;
     }
 
@@ -2651,6 +2688,19 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
             sheng_pen_key_engine_on_up(&_keyEngine, &_profile, slot, nowMs, &kOut);
         }
         [self applyKeyEngineOutput:&kOut forSlot:slot nowMs:nowMs];
+        // H-1 / L-1: Complete any deferred dynamic tap mask reconfiguration or
+        // teardown asynchronously now that the clearing KeyUp has been processed.
+        if (!isKeyDown &&
+            ![self hasAnyInterceptedKeySlot] &&
+            _activeTapMask != [self desiredEventTapMask]) {
+            __weak ShengPenEventEngine *weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                ShengPenEventEngine *strongSelf = weakSelf;
+                if (strongSelf) {
+                    [strongSelf syncRunningState];
+                }
+            });
+        }
         return NULL;
     }
 
@@ -2940,7 +2990,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 @end
 
 // ============================================================================
-// Native macOS 2-Pane Profile Preferences Window (720 x 530 pt)
+// Native macOS 2-Pane Profile Preferences Window (740 x 530 pt)
 // ============================================================================
 
 @interface ShengFlippedView : NSView

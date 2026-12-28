@@ -1769,6 +1769,32 @@ static void test_v100_legacy_json_tolerance_and_dynamic_mouse_tap() {
     assert(parsedBool.count == 2u && strcmp(parsedBool.activeProfileId, "drawing") == 0);
     assert(sheng_pen_store_parse_v3_json(nullptr, &parsedBool) == 0);
 
+    // L-2: Reject non-finite JSON numbers (1e500 -> INFINITY) and unpaired surrogates,
+    // while cleanly decoding valid UTF-16 surrogate pairs (e.g. \uD83D\uDD8A -> U+1F58A).
+    const char *infJson =
+        "{\"version\":3,\"activeProfileId\":\"tablet\",\"profiles\":["
+        "{\"id\":\"tablet\",\"scrollSpeed\":1e500}]}";
+    assert(sheng_pen_store_parse_v3_json(infJson, &parsedBool) == 0);
+
+    const char *badSurrJson =
+        "{\"version\":3,\"activeProfileId\":\"tablet\",\"profiles\":["
+        "{\"id\":\"custom_1\",\"name\":\"Bad\\uD83D\"}]}";
+    assert(sheng_pen_store_parse_v3_json(badSurrJson, &parsedBool) == 0);
+
+    const char *badLowSurrJson =
+        "{\"version\":3,\"activeProfileId\":\"tablet\",\"profiles\":["
+        "{\"id\":\"custom_1\",\"name\":\"Bad\\uDD8A\"}]}";
+    assert(sheng_pen_store_parse_v3_json(badLowSurrJson, &parsedBool) == 0);
+
+    const char *emojiJson =
+        "{\"version\":3,\"activeProfileId\":\"custom_1\",\"profiles\":["
+        "{\"id\":\"custom_1\",\"name\":\"\\uD83D\\uDD8A Note\"}]}";
+    ShengPenProfileStore parsedEmoji;
+    assert(sheng_pen_store_parse_v3_json(emojiJson, &parsedEmoji) == 1);
+    int eIdx = sheng_pen_store_find_index(&parsedEmoji, "custom_1");
+    assert(eIdx >= 0);
+    assert(strcmp(parsedEmoji.profiles[eIdx].name, "\xF0\x9F\x96\x8A Note") == 0);
+
     // 2. Dynamic mouse-tap helper: 0 for default Drawing Mode, 1 for Tablet Mode or HOLD_SCROLL
     assert(sheng_pen_profile_needs_mouse_tap(nullptr) == 0);
     assert(sheng_pen_profile_needs_key_tap(nullptr) == 0);
@@ -1822,6 +1848,115 @@ static void test_v100_legacy_json_tolerance_and_dynamic_mouse_tap() {
     printf("[PASS] test_v100_legacy_json_tolerance_and_dynamic_mouse_tap\n");
 }
 
+static void test_v100_deferred_tap_reconfig_and_hold_scroll_unbind() {
+    // 1. H-1 / L-1: Switching via a held key (longAction = SWITCH_PROFILE_TARGET) from a
+    //    key-enabled profile into a mouse-only profile (needsKeys == 0, needsMouse == 1)
+    //    MUST defer tap mask teardown/reconfiguration until the clearing KeyUp arrives,
+    //    ensuring cgInterceptedActive clears cleanly and Xiaomi Magnetic Keyboard
+    //    PageDown/PageUp is never hijacked or stuck.
+    ShengPenProfile profA, profMouseOnly, profAllNone;
+    sheng_pen_profile_init_tablet(&profA);
+    profA.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_UNDO;
+    profA.keys[SHENG_PEN_KEY_LOWER].longAction  = SHENG_ACT_SWITCH_PROFILE_TARGET;
+    sheng_pen_copy_str(profA.keys[SHENG_PEN_KEY_LOWER].longTargetProfileId,
+                       sizeof(profA.keys[SHENG_PEN_KEY_LOWER].longTargetProfileId), "mouse_only");
+
+    sheng_pen_profile_init_tablet(&profMouseOnly);
+    sheng_pen_copy_str(profMouseOnly.id, sizeof(profMouseOnly.id), "mouse_only");
+    for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+        profMouseOnly.keys[s].shortAction = SHENG_ACT_NONE;
+        profMouseOnly.keys[s].longAction  = SHENG_ACT_NONE;
+    }
+    assert(sheng_pen_profile_needs_key_tap(&profMouseOnly) == 0);
+    assert(sheng_pen_profile_needs_mouse_tap(&profMouseOnly) == 1);
+
+    profAllNone = profMouseOnly;
+    profAllNone.scrollMode = SHENG_PEN_SCROLL_OFF;
+    assert(sheng_pen_profile_needs_event_tap(&profAllNone) == 0);
+
+    ShengPenKeyCorrelator corr;
+    sheng_pen_key_correlator_init(&corr);
+    ShengPenKeyEngine ke;
+    sheng_pen_key_engine_init(&ke);
+    ShengPenKeyEngineOutput kOut;
+
+    // Idle state: no deferral needed
+    assert(sheng_pen_key_correlator_has_any_intercepted(&corr) == 0);
+    assert(sheng_pen_should_defer_tap_reconfig(&corr, 1, 1) == 0);
+
+    // Press & hold Focus Pen Lower (0x4E) in Profile A -> long-press fires switch
+    sheng_pen_key_correlator_record_hid(&corr, SHENG_PEN_KEY_LOWER, 1, 1000ull);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 1010ull) == 1);
+    assert(sheng_pen_key_correlator_has_any_intercepted(&corr) == 1);
+    sheng_pen_key_engine_on_down(&ke, &profA, SHENG_PEN_KEY_LOWER, 0, 1010ull, &kOut);
+    const uint64_t g = kOut.timerGeneration;
+    sheng_pen_key_engine_on_timer(&ke, &profA, SHENG_PEN_KEY_LOWER, g, &kOut);
+    assert(kOut.cmd == SHENG_KEY_CMD_FIRE_DISCRETE && kOut.action == SHENG_ACT_SWITCH_PROFILE_TARGET);
+
+    // Profile switches to profMouseOnly (needsKeys: 1 -> 0) while key is STILL held:
+    // Tap reconfig MUST be deferred when tap is running & AX trusted!
+    uint8_t cTimers = 0u, sGlide = 0u, sHold = 0u;
+    sheng_pen_key_engine_reset_all(&ke, &cTimers, &sGlide, &sHold);
+    assert(sheng_pen_should_defer_tap_reconfig(&corr, 1, 1) == 1);
+    // If AX permission is revoked or tap isn't running, never defer teardown!
+    assert(sheng_pen_should_defer_tap_reconfig(&corr, 1, 0) == 0);
+    assert(sheng_pen_should_defer_tap_reconfig(&corr, 0, 1) == 0);
+
+    // Held auto-repeat is still caught by deferred key-capable tap & swallowed
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 1, 1600ull) == 1);
+    assert(sheng_pen_should_defer_tap_reconfig(&corr, 1, 1) == 1);
+
+    // Physical KeyUp arrives -> clears cgInterceptedActive -> deferral ends immediately!
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 1700ull) == 1);
+    assert(sheng_pen_key_correlator_has_any_intercepted(&corr) == 0);
+    assert(sheng_pen_should_defer_tap_reconfig(&corr, 1, 1) == 0);
+
+    // After returning to a key-enabled profile, Xiaomi Magnetic Keyboard PageDown
+    // (no pen HID report) passes through cleanly on BOTH KeyDown and KeyUp!
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 1, 0, 2000ull) == 0);
+    assert(sheng_pen_key_correlator_match_cg_event(&corr, SHENG_PEN_KEY_LOWER, 0, 0, 2050ull) == 0);
+
+    // 2. M-1: In-place HOLD_SCROLL unbinding triggers balanced scroll reset even when
+    //    profileSwitched == 0 and scrollMode is unchanged (both OFF and TOUCH_DRAG).
+    ShengPenProfile pPrev, pNext;
+    sheng_pen_profile_init_drawing(&pPrev); // scrollMode == OFF
+    pPrev.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_HOLD_SCROLL;
+    pNext = pPrev;
+    // Unrelated edit (speed tweak) -> does NOT require scroll reset
+    pNext.scrollSpeed = 1.6;
+    assert(sheng_pen_profile_update_needs_scroll_reset(&pPrev, &pNext, 0) == 0);
+    // Unbind HOLD_SCROLL in-place while scrollMode stays OFF -> MUST reset scroll & tap!
+    pNext.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_UNDO;
+    assert(sheng_pen_profile_needs_mouse_tap(&pPrev) == 1);
+    assert(sheng_pen_profile_needs_mouse_tap(&pNext) == 0);
+    assert(sheng_pen_profile_update_needs_scroll_reset(&pPrev, &pNext, 0) == 1);
+
+    // Simulate active HOLD_SCROLL hover scroll -> cancel_all emits balanced ENDED (0)
+    ShengPenScrollEngine se;
+    sheng_pen_scroll_engine_init(&se);
+    ShengPenScrollOutput sOut;
+    sheng_pen_scroll_on_move(&se, &pPrev, 400.0, 400.0, 3000ull, 0, 1, &sOut);
+    sheng_pen_scroll_on_move(&se, &pPrev, 400.0, 380.0, 3016ull, 0, 1, &sOut);
+    assert(se.state == SHENG_SCROLL_STATE_SCROLLING && se.scrollPhaseOpen == 1u);
+    sheng_pen_scroll_on_cancel_all(&se, &sOut);
+    assert(sOut.emitScroll == 1u && sOut.scrollDx == 0 && sOut.scrollDy == 0);
+    assert(sOut.scrollPhase == SHENG_SCROLL_PHASE_ENDED && se.state == SHENG_SCROLL_STATE_IDLE);
+    assert(se.scrollPhaseOpen == 0u && se.holdHoverMode == 0u);
+
+    // Unbind HOLD_SCROLL in-place under TOUCH_DRAG (needs_mouse_tap stays 1, hold_scroll 1->0) -> MUST reset!
+    sheng_pen_profile_init_tablet(&pPrev);
+    pPrev.keys[SHENG_PEN_KEY_UPPER].longAction = SHENG_ACT_HOLD_SCROLL;
+    pNext = pPrev;
+    pNext.keys[SHENG_PEN_KEY_UPPER].longAction = SHENG_ACT_NONE;
+    assert(sheng_pen_profile_needs_mouse_tap(&pPrev) == 1 && sheng_pen_profile_needs_mouse_tap(&pNext) == 1);
+    assert(sheng_pen_profile_update_needs_scroll_reset(&pPrev, &pNext, 0) == 1);
+
+    // Profile switch always requires scroll reset
+    assert(sheng_pen_profile_update_needs_scroll_reset(&pNext, &pNext, 1) == 1);
+
+    printf("[PASS] test_v100_deferred_tap_reconfig_and_hold_scroll_unbind\n");
+}
+
 int main() {
     test_mac_codec();
     test_kernel_diag_parser();
@@ -1849,6 +1984,7 @@ int main() {
     test_v301_button_glide_phase_balance_fuzz();
     test_v100_discrete_vs_continuous_long_none_behavior();
     test_v100_legacy_json_tolerance_and_dynamic_mouse_tap();
-    printf("ALL SHENG PEN DOCK + SETTINGS CORE v1.0.0 TESTS PASSED (26/26)\n");
+    test_v100_deferred_tap_reconfig_and_hold_scroll_unbind();
+    printf("ALL SHENG PEN DOCK + SETTINGS CORE v1.0.0 TESTS PASSED (27/27)\n");
     return 0;
 }
