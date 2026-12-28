@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Comprehensive host unit tests for ShengPenDockCore.h and
 // ShengPenSettingsCore.h (v1.0.0: Profile store CRUD + v2->v3 migration,
-// unified 3-key short/long press state machine, discrete vs continuous long=NONE
-// semantics, Focus air-mouse visual cursor anchor freeze, 80 ms HID key
-// isolation, AXRole/Bundle smart scroll bypass, continuous scroll & momentum
-// phase balance, button impulse & held glide with native momentum handoff,
-// B2-2 stray-move guard, and allowlisted kernel sysctl diff batch builder).
+// tolerant v3 JSON parsing, dynamic mouse/key tap classifier, unified 3-key
+// short/long press state machine, discrete vs continuous long=NONE semantics,
+// 80 ms HID key isolation, AXRole/Bundle smart scroll bypass, continuous
+// scroll & momentum phase balance, button impulse & held glide with native
+// momentum handoff, B2-2 stray-move guard, and allowlisted kernel sysctl diff
+// batch builder).
 
 #include <cassert>
 #include <cmath>
@@ -381,10 +382,9 @@ static void test_v3_profile_store_crud_and_limits() {
     ShengPenProfileStore store;
     sheng_pen_store_init_default(&store);
 
-    // 1. Default factory store: 2 built-in profiles, tablet active, air-mouse default OFF
+    // 1. Default factory store: 2 built-in profiles, tablet active
     assert(store.version == SHENG_PEN_STORE_VERSION);
     assert(store.count == 2u);
-    assert(store.enableFocusAirMouse == 0u);
     assert(strcmp(store.activeProfileId, "tablet") == 0);
 
     const ShengPenProfile *tab = &store.profiles[0];
@@ -485,10 +485,7 @@ static void test_v3_profile_store_crud_and_limits() {
     assert(sheng_pen_store_find_index(&broken, "drawing") >= 0);
     assert(strcmp(broken.activeProfileId, "tablet") == 0);
 
-    // 9. needs_event_tap reflects enableFocusAirMouse == 0 (default) vs 1 (native passthrough)
-    assert(sheng_pen_store_needs_event_tap(&broken) == 1);
-    broken.enableFocusAirMouse = 1u;
-    // Active tablet still needs tap (scroll + keys)
+    // 9. needs_event_tap reflects active profile bindings and scrollMode (zero-overhead standby)
     assert(sheng_pen_store_needs_event_tap(&broken) == 1);
     // Clear all keys and scroll on active profile -> zero-overhead standby!
     ShengPenProfile *act = sheng_pen_store_active_profile_mut(&broken);
@@ -498,8 +495,8 @@ static void test_v3_profile_store_crud_and_limits() {
         act->keys[s].longAction  = SHENG_ACT_NONE;
     }
     assert(sheng_pen_store_needs_event_tap(&broken) == 0);
-    // Re-enabling Focus air-mouse suppression (0) requires tap again!
-    broken.enableFocusAirMouse = 0u;
+    // Re-binding a single key action requires key tap again
+    act->keys[SHENG_PEN_KEY_FOCUS].shortAction = SHENG_ACT_SWITCH_PROFILE_NEXT;
     assert(sheng_pen_store_needs_event_tap(&broken) == 1);
 
     printf("[PASS] test_v3_profile_store_crud_and_limits\n");
@@ -522,7 +519,6 @@ static void test_v3_profile_v2_migration() {
     sheng_pen_copy_str(v2.bypassBundles, sizeof(v2.bypassBundles), "com.custom.Paint");
     sheng_pen_store_migrate_from_v2(&store, &v2);
     assert(strcmp(store.activeProfileId, "drawing") == 0);
-    assert(store.enableFocusAirMouse == 0u);
     const ShengPenProfile *active = sheng_pen_store_active_profile(&store);
     assert(active->keys[SHENG_PEN_KEY_LOWER].shortAction == SHENG_ACT_UNDO);
     assert(active->keys[SHENG_PEN_KEY_UPPER].shortAction == SHENG_ACT_REDO);
@@ -685,36 +681,6 @@ static void test_v3_unified_3key_short_long_press() {
     assert(cancelTimers == 1u && stopHold == 1u && sheng_pen_key_engine_is_hold_scroll_active(&ke) == 0);
 
     printf("[PASS] test_v3_unified_3key_short_long_press\n");
-}
-
-// ============================================================================
-// v3.0.0 Focus Air-Mouse Default-OFF Suppression Tests
-// ============================================================================
-
-static void test_v3_focus_air_mouse_suppression() {
-    const uint64_t t0 = 10000000000ull; // 10s in ns
-
-    // 1. enableFocusAirMouse == 1 -> ALWAYS passthrough (0)
-    assert(sheng_pen_should_suppress_air_mouse(1, 0, 0, 1, t0, t0 - 1000ull) == 0);
-    assert(sheng_pen_should_suppress_air_mouse(1, 0, 0, 0, t0, t0) == 0);
-
-    // 2. Stylus touching screen OR tablet-point hover -> NEVER suppress (0)
-    assert(sheng_pen_should_suppress_air_mouse(0, 1, 0, 1, t0, t0) == 0);
-    assert(sheng_pen_should_suppress_air_mouse(0, 0, 1, 1, t0, t0) == 0);
-    assert(sheng_pen_should_suppress_air_mouse(0, 1, 1, 0, t0, t0) == 0);
-
-    // 3. enableFocusAirMouse == 0, non-tablet move while Focus key held -> SUPPRESS (1)
-    assert(sheng_pen_should_suppress_air_mouse(0, 0, 0, 1, t0, 0ull) == 1);
-
-    // 4. enableFocusAirMouse == 0, recent 0022:4D80 Mouse HID motion (<= 80 ms) -> SUPPRESS (1)
-    assert(sheng_pen_should_suppress_air_mouse(0, 0, 0, 0, t0, t0) == 1);
-    assert(sheng_pen_should_suppress_air_mouse(0, 0, 0, 0, t0, t0 - SHENG_PEN_AIR_MOUSE_SUPPRESS_NS) == 1);
-
-    // 5. After > 80 ms and Focus key not held -> 100% passthrough (trackpad immune!)
-    assert(sheng_pen_should_suppress_air_mouse(0, 0, 0, 0, t0, t0 - SHENG_PEN_AIR_MOUSE_SUPPRESS_NS - 1ull) == 0);
-    assert(sheng_pen_should_suppress_air_mouse(0, 0, 0, 0, t0, 0ull) == 0);
-
-    printf("[PASS] test_v3_focus_air_mouse_suppression\n");
 }
 
 // ============================================================================
@@ -1600,7 +1566,7 @@ static void test_v301_button_glide_phase_balance_fuzz() {
 }
 
 // ============================================================================
-// v1.0.0 Regression Tests (Discrete long=NONE & Visual Air-Mouse Cursor Freeze)
+// v1.0.0 Regression Tests (Discrete long=NONE, Legacy JSON & Dynamic Tap Mask)
 // ============================================================================
 
 static void test_v100_discrete_vs_continuous_long_none_behavior() {
@@ -1687,7 +1653,7 @@ static void test_v100_discrete_vs_continuous_long_none_behavior() {
     assert(sheng_pen_key_engine_is_hold_scroll_active(&ke) == 0);
 
     // 4. Case 3: short=NONE + long=NONE on Focus key -> tracks slot.active = 1 during hold
-    //    so air-mouse suppression still knows Focus key is held, cleans up on KeyUp with NONE
+    //    (keeping B2-1 r2 resync balanced), cleans up on KeyUp with NONE
     p.keys[SHENG_PEN_KEY_FOCUS].shortAction = SHENG_ACT_NONE;
     p.keys[SHENG_PEN_KEY_FOCUS].longAction  = SHENG_ACT_NONE;
     sheng_pen_key_engine_on_down(&ke, &p, SHENG_PEN_KEY_FOCUS, 0, 6000ull, &out);
@@ -1700,80 +1666,160 @@ static void test_v100_discrete_vs_continuous_long_none_behavior() {
     printf("[PASS] test_v100_discrete_vs_continuous_long_none_behavior\n");
 }
 
-static void test_v100_air_mouse_cursor_anchor_and_warp_filter() {
-    const uint64_t t0 = 20000000000ull; // 20s in ns
-    ShengPenAirMouseAnchor anchor;
-    sheng_pen_air_mouse_anchor_reset(&anchor);
-    ShengPenAirMouseFilterOutput out;
+static void test_v100_legacy_json_tolerance_and_dynamic_mouse_tap() {
+    // 1. Parsing ShengPenProfileStoreV3 JSON containing stale "enableFocusAirMouse":0
+    //    succeeds cleanly without losing built-in or custom profiles.
+    const char *legacyJson =
+        "{"
+        "\"version\":3,"
+        "\"activeProfileId\":\"custom_1\","
+        "\"enableFocusAirMouse\":0,"
+        "\"unknownNested\":{\"a\":[1,true,null,\"ok\"]},"
+        "\"profiles\":["
+          "{"
+            "\"id\":\"tablet\","
+            "\"name\":\"\\u5e73\\u677f\\u6a21\\u5f0f\","
+            "\"builtin\":true,"
+            "\"longPressMs\":450,"
+            "\"scrollMode\":2,"
+            "\"naturalScroll\":true,"
+            "\"momentumEnabled\":true,"
+            "\"scrollSpeed\":1.5,"
+            "\"dragThresholdPx\":12,"
+            "\"bypassBundles\":\"com.apple.freeform,org.kde.krita\","
+            "\"keys\":["
+              "{\"slot\":1,\"shortAction\":3,\"shortTargetProfileId\":\"\",\"longAction\":0,\"longTargetProfileId\":\"\"},"
+              "{\"slot\":2,\"shortAction\":4,\"shortTargetProfileId\":\"\",\"longAction\":0,\"longTargetProfileId\":\"\"},"
+              "{\"slot\":3,\"shortAction\":1,\"shortTargetProfileId\":\"\",\"longAction\":7,\"longTargetProfileId\":\"\"}"
+            "],"
+            "\"kernelFeel\":{\"syncEnabled\":true,\"hoverMove\":0,\"liftDrop\":55,\"tapSlop\":90,\"pmax\":4095}"
+          "},"
+          "{"
+            "\"id\":\"drawing\","
+            "\"name\":\"绘图模式\","
+            "\"builtin\":true,"
+            "\"longPressMs\":420,"
+            "\"scrollMode\":0,"
+            "\"naturalScroll\":true,"
+            "\"momentumEnabled\":true,"
+            "\"scrollSpeed\":1.2,"
+            "\"dragThresholdPx\":10,"
+            "\"keys\":["
+              "{\"slot\":1,\"shortAction\":5,\"shortTargetProfileId\":\"\",\"longAction\":0,\"longTargetProfileId\":\"\"},"
+              "{\"slot\":2,\"shortAction\":6,\"shortTargetProfileId\":\"\",\"longAction\":0,\"longTargetProfileId\":\"\"},"
+              "{\"slot\":3,\"shortAction\":1,\"shortTargetProfileId\":\"\",\"longAction\":7,\"longTargetProfileId\":\"\"}"
+            "],"
+            "\"kernelFeel\":{\"syncEnabled\":1,\"hoverMove\":1,\"liftDrop\":55,\"tapSlop\":40,\"pmax\":4095}"
+          "},"
+          "{"
+            "\"id\":\"custom_1\","
+            "\"name\":\"PDF 阅读\","
+            "\"builtin\":false,"
+            "\"longPressMs\":500,"
+            "\"scrollMode\":0,"
+            "\"naturalScroll\":false,"
+            "\"momentumEnabled\":true,"
+            "\"scrollSpeed\":1.8,"
+            "\"dragThresholdPx\":14,"
+            "\"keys\":["
+              "{\"slot\":1,\"shortAction\":9,\"shortTargetProfileId\":\"\",\"longAction\":16,\"longTargetProfileId\":\"\"},"
+              "{\"slot\":2,\"shortAction\":10,\"shortTargetProfileId\":\"\",\"longAction\":0,\"longTargetProfileId\":\"\"},"
+              "{\"slot\":3,\"shortAction\":2,\"shortTargetProfileId\":\"drawing\",\"longAction\":7,\"longTargetProfileId\":\"\"}"
+            "],"
+            "\"kernelFeel\":{\"syncEnabled\":false,\"hoverMove\":0,\"liftDrop\":60,\"tapSlop\":110,\"pmax\":6000}"
+          "}"
+        "]"
+        "}";
 
-    // 1. No prior normal position: first suppressed move latches pre-delta (loc - delta)
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0, 0ull, 512.0, 296.0, 12, -4, &out);
-    assert(out.suppress == 1u && out.warp == 1u);
-    assert(fabs(out.warpX - 500.0) < 1e-9 && fabs(out.warpY - 300.0) < 1e-9);
-    assert(anchor.anchorLatched == 1u && anchor.hasLastNormal == 0u);
+    ShengPenProfileStore parsed;
+    sheng_pen_store_init_default(&parsed);
+    assert(sheng_pen_store_parse_v3_json(legacyJson, &parsed) == 1);
+    assert(parsed.count == 3u);
+    assert(strcmp(parsed.activeProfileId, "custom_1") == 0);
+    assert(strcmp(parsed.profiles[0].id, "tablet") == 0);
+    assert(strcmp(parsed.profiles[0].name, "\xE5\xB9\xB3\xE6\x9D\xBF\xE6\xA8\xA1\xE5\xBC\x8F") == 0);
+    assert(parsed.profiles[0].longPressMs == 450u);
+    assert(fabs(parsed.profiles[0].scrollSpeed - 1.5) < 1e-9);
+    assert(parsed.profiles[0].dragThresholdPx == 12.0);
+    assert(strcmp(parsed.profiles[0].bypassBundles, "com.apple.freeform,org.kde.krita") == 0);
 
-    // Subsequent air-mouse waves warp back to the EXACT same latched anchor (500, 300)
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 8000000ull, 0ull, 540.0, 280.0, 28, -16, &out);
-    assert(out.suppress == 1u && out.warp == 1u);
-    assert(fabs(out.warpX - 500.0) < 1e-9 && fabs(out.warpY - 300.0) < 1e-9);
+    assert(strcmp(parsed.profiles[1].id, "drawing") == 0);
+    assert(parsed.profiles[1].scrollMode == SHENG_PEN_SCROLL_OFF);
+    assert(parsed.profiles[1].keys[SHENG_PEN_KEY_LOWER].shortAction == SHENG_ACT_UNDO);
+    assert(parsed.profiles[1].kernelFeel.hoverMove == 1 && parsed.profiles[1].kernelFeel.tapSlop == 40);
 
-    // 2. Normal trackpad move (Focus not held & air-mouse quiet) clears anchor and records lastNormal
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 0, t0 + 200000000ull, 0ull, 720.5, 410.25, 5, 3, &out);
-    assert(out.suppress == 0u && out.warp == 0u);
-    assert(anchor.anchorLatched == 0u && anchor.hasLastNormal == 1u);
-    assert(fabs(anchor.lastNormalX - 720.5) < 1e-9 && fabs(anchor.lastNormalY - 410.25) < 1e-9);
+    assert(strcmp(parsed.profiles[2].id, "custom_1") == 0);
+    assert(strcmp(parsed.profiles[2].name, "PDF 阅读") == 0);
+    assert(parsed.profiles[2].builtin == 0u && parsed.profiles[2].longPressMs == 500u);
+    assert(parsed.profiles[2].naturalScroll == 0u && fabs(parsed.profiles[2].scrollSpeed - 1.8) < 1e-9);
+    assert(parsed.profiles[2].keys[SHENG_PEN_KEY_LOWER].longAction == SHENG_ACT_HOLD_SCROLL);
+    assert(parsed.profiles[2].keys[SHENG_PEN_KEY_FOCUS].shortAction == SHENG_ACT_SWITCH_PROFILE_TARGET);
+    assert(strcmp(parsed.profiles[2].keys[SHENG_PEN_KEY_FOCUS].shortTargetProfileId, "drawing") == 0);
+    assert(parsed.profiles[2].kernelFeel.syncEnabled == 0u && parsed.profiles[2].kernelFeel.pmax == 6000);
 
-    // 3. New suppression episode latches lastNormal (720.5, 410.25) even if delta is rounded/zero
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 0, t0 + 300000000ull, t0 + 295000000ull,
-                                    735.0, 398.0, 14, -12, &out);
-    assert(out.suppress == 1u && out.warp == 1u);
-    assert(fabs(out.warpX - 720.5) < 1e-9 && fabs(out.warpY - 410.25) < 1e-9);
-    // Repeated suppression keeps warping to (720.5, 410.25) without mutating lastNormal
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 310000000ull, t0 + 308000000ull,
-                                    760.0, 380.0, 25, -18, &out);
-    assert(out.suppress == 1u && out.warp == 1u);
-    assert(fabs(out.warpX - 720.5) < 1e-9 && fabs(out.warpY - 410.25) < 1e-9);
-    assert(fabs(anchor.lastNormalX - 720.5) < 1e-9 && fabs(anchor.lastNormalY - 410.25) < 1e-9);
+    // Boolean form "enableFocusAirMouse":false also loads cleanly
+    const char *legacyBoolJson =
+        "{\"version\":3,\"activeProfileId\":\"drawing\",\"enableFocusAirMouse\":false,\"profiles\":[]}";
+    ShengPenProfileStore parsedBool;
+    assert(sheng_pen_store_parse_v3_json(legacyBoolJson, &parsedBool) == 1);
+    assert(parsedBool.count == 2u && strcmp(parsedBool.activeProfileId, "drawing") == 0);
 
-    // 4. Toggling enableFocusAirMouse = 1 immediately clears anchor and passes through at 0 ms!
-    sheng_pen_air_mouse_filter_step(&anchor, 1, 0, 0, 1, t0 + 320000000ull, t0 + 320000000ull,
-                                    800.0, 450.0, 10, 10, &out);
-    assert(out.suppress == 0u && out.warp == 0u && anchor.anchorLatched == 0u);
-    assert(fabs(anchor.lastNormalX - 800.0) < 1e-9 && fabs(anchor.lastNormalY - 450.0) < 1e-9);
+    // Malformed JSON returns 0 without corrupting destination store
+    assert(sheng_pen_store_parse_v3_json("{broken", &parsedBool) == 0);
+    assert(parsedBool.count == 2u && strcmp(parsedBool.activeProfileId, "drawing") == 0);
+    assert(sheng_pen_store_parse_v3_json(nullptr, &parsedBool) == 0);
 
-    // 5. Stylus touching screen (penTipDown = 1) NEVER warps or suppresses and clears latch!
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 400000000ull, 0ull, 810.0, 460.0, 10, 10, &out);
-    assert(out.suppress == 1u && anchor.anchorLatched == 1u);
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 1, 1, t0 + 408000000ull, t0 + 408000000ull,
-                                    825.0, 470.0, 15, 10, &out);
-    assert(out.suppress == 0u && out.warp == 0u && anchor.anchorLatched == 0u);
+    // 2. Dynamic mouse-tap helper: 0 for default Drawing Mode, 1 for Tablet Mode or HOLD_SCROLL
+    assert(sheng_pen_profile_needs_mouse_tap(nullptr) == 0);
+    assert(sheng_pen_profile_needs_key_tap(nullptr) == 0);
 
-    // 6. Tablet-point hover (isTabletPoint = 1) NEVER warps or suppresses!
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 1, 0, 1, t0 + 416000000ull, t0 + 416000000ull,
-                                    840.0, 480.0, 15, 10, &out);
-    assert(out.suppress == 0u && out.warp == 0u && anchor.anchorLatched == 0u);
+    ShengPenProfile drw, tab, custom;
+    sheng_pen_profile_init_drawing(&drw);
+    sheng_pen_profile_init_tablet(&tab);
 
-    // 7. After > 80ms air-mouse quiet with Focus not held -> trackpad passes through untouched!
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 0,
-                                    t0 + 500000000ull,
-                                    t0 + 500000000ull - SHENG_PEN_AIR_MOUSE_SUPPRESS_NS - 1ull,
-                                    900.0, 500.0, 60, 20, &out);
-    assert(out.suppress == 0u && out.warp == 0u && anchor.anchorLatched == 0u);
+    // Default Drawing Mode: ZERO mouse/pointer tap, key tap only!
+    assert(sheng_pen_profile_needs_mouse_tap(&drw) == 0);
+    assert(sheng_pen_profile_needs_key_tap(&drw) == 1);
+    assert(sheng_pen_profile_needs_event_tap(&drw) == 1);
 
-    // 8. Clear-latch helper preserves lastNormal while releasing active warp lock
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 600000000ull, 0ull, 912.0, 512.0, 12, 12, &out);
-    assert(out.suppress == 1u && anchor.anchorLatched == 1u);
-    sheng_pen_air_mouse_anchor_clear_latch(&anchor);
-    assert(anchor.anchorLatched == 0u && anchor.hasLastNormal == 1u);
-    assert(fabs(anchor.lastNormalX - 900.0) < 1e-9 && fabs(anchor.lastNormalY - 500.0) < 1e-9);
+    // Default Tablet Mode: requires mouse tap + key tap
+    assert(sheng_pen_profile_needs_mouse_tap(&tab) == 1);
+    assert(sheng_pen_profile_needs_key_tap(&tab) == 1);
+    assert(sheng_pen_profile_needs_event_tap(&tab) == 1);
 
-    // 9. Non-finite coordinates are safely guarded (never emit NaN warp targets)
-    sheng_pen_air_mouse_anchor_reset(&anchor);
-    sheng_pen_air_mouse_filter_step(&anchor, 0, 0, 0, 1, t0 + 700000000ull, 0ull,
-                                    NAN, 100.0, 5, 5, &out);
-    assert(out.suppress == 1u && out.warp == 0u && anchor.anchorLatched == 0u);
+    // Drawing Mode with button smooth scroll (SCROLL_DOWN/UP) still needs ZERO mouse tap!
+    custom = drw;
+    custom.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_SCROLL_DOWN;
+    custom.keys[SHENG_PEN_KEY_UPPER].shortAction = SHENG_ACT_SCROLL_UP;
+    assert(sheng_pen_profile_needs_mouse_tap(&custom) == 0);
+    assert(sheng_pen_profile_needs_key_tap(&custom) == 1);
 
-    printf("[PASS] test_v100_air_mouse_cursor_anchor_and_warp_filter\n");
+    // Binding HOLD_SCROLL to any short or long slot immediately requires mouse tap
+    custom = drw;
+    custom.keys[SHENG_PEN_KEY_LOWER].shortAction = SHENG_ACT_HOLD_SCROLL;
+    assert(sheng_pen_profile_needs_mouse_tap(&custom) == 1);
+    custom = drw;
+    custom.keys[SHENG_PEN_KEY_FOCUS].longAction = SHENG_ACT_HOLD_SCROLL;
+    assert(sheng_pen_profile_needs_mouse_tap(&custom) == 1);
+    // Custom parsed profile #2 (scrollMode==OFF, Lower longAction==HOLD_SCROLL) requires mouse tap
+    assert(sheng_pen_profile_needs_mouse_tap(&parsed.profiles[2]) == 1);
+
+    // HOLD_BUTTON scrollMode requires mouse tap
+    custom = drw;
+    custom.scrollMode = SHENG_PEN_SCROLL_HOLD_BUTTON;
+    assert(sheng_pen_profile_needs_mouse_tap(&custom) == 1);
+
+    // All keys NONE + scrollMode OFF -> neither key tap nor mouse tap (tap stopped completely!)
+    custom = drw;
+    for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+        custom.keys[s].shortAction = SHENG_ACT_NONE;
+        custom.keys[s].longAction  = SHENG_ACT_NONE;
+    }
+    assert(sheng_pen_profile_needs_mouse_tap(&custom) == 0);
+    assert(sheng_pen_profile_needs_key_tap(&custom) == 0);
+    assert(sheng_pen_profile_needs_event_tap(&custom) == 0);
+
+    printf("[PASS] test_v100_legacy_json_tolerance_and_dynamic_mouse_tap\n");
 }
 
 int main() {
@@ -1786,7 +1832,6 @@ int main() {
     test_v3_profile_store_crud_and_limits();
     test_v3_profile_v2_migration();
     test_v3_unified_3key_short_long_press();
-    test_v3_focus_air_mouse_suppression();
     test_settings_key_correlator_and_keyboard_isolation();
     test_settings_drag_bypass_classifier();
     test_settings_scroll_tap_vs_drag_and_direction();
@@ -1803,7 +1848,7 @@ int main() {
     test_v301_proximity_leave_and_b22_stray_move_guard();
     test_v301_button_glide_phase_balance_fuzz();
     test_v100_discrete_vs_continuous_long_none_behavior();
-    test_v100_air_mouse_cursor_anchor_and_warp_filter();
-    printf("ALL SHENG PEN DOCK + SETTINGS CORE v1.0.0 TESTS PASSED (27/27)\n");
+    test_v100_legacy_json_tolerance_and_dynamic_mouse_tap();
+    printf("ALL SHENG PEN DOCK + SETTINGS CORE v1.0.0 TESTS PASSED (26/26)\n");
     return 0;
 }

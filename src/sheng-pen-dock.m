@@ -51,7 +51,6 @@ static const CGFloat kStatusItemFixedLength = 26.0;
 static NSString *const kPrefProfileStoreV3      = @"ShengPenProfileStoreV3";
 static NSString *const kPrefShowBatteryPercent  = @"ShowBatteryPercent";
 static NSString *const kPrefEnableNotifications = @"EnableNotifications";
-static NSString *const kPrefEnableFocusAirMouse = @"EnableFocusAirMouse";
 static NSString *const kLaunchAgentLabel        = @"com.unixnu.sheng-pen-dock";
 
 // Legacy v2.2.0 NSUserDefaults keys (read-only for seamless one-time migration)
@@ -73,10 +72,6 @@ static int gInstanceLockFd = -1;
 
 static uint64_t monotonicNowMs(void) {
     return (uint64_t)(NSProcessInfo.processInfo.systemUptime * 1000.0);
-}
-
-static uint64_t monotonicNowNs(void) {
-    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
 }
 
 static BOOL acquireSingleInstanceLock(void) {
@@ -261,7 +256,6 @@ static void saveProfileStoreToDefaults(const ShengPenProfileStore *store) {
     NSDictionary *root = @{
         @"version": @(SHENG_PEN_STORE_VERSION),
         @"activeProfileId": utf8StringOrEmpty(clean.activeProfileId),
-        @"enableFocusAirMouse": @(clean.enableFocusAirMouse != 0u),
         @"profiles": profilesArr
     };
 
@@ -272,7 +266,6 @@ static void saveProfileStoreToDefaults(const ShengPenProfileStore *store) {
         if (jsonStr) {
             NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
             [ud setObject:jsonStr forKey:kPrefProfileStoreV3];
-            [ud setBool:(clean.enableFocusAirMouse != 0u) forKey:kPrefEnableFocusAirMouse];
         }
     }
 }
@@ -311,11 +304,6 @@ static void loadProfileStoreFromDefaults(ShengPenProfileStore *store) {
             if ([root[@"activeProfileId"] isKindOfClass:[NSString class]]) {
                 sheng_pen_copy_str(parsed.activeProfileId, sizeof(parsed.activeProfileId),
                                    [(NSString *)root[@"activeProfileId"] UTF8String]);
-            }
-            if ([root[@"enableFocusAirMouse"] isKindOfClass:[NSNumber class]]) {
-                parsed.enableFocusAirMouse = [(NSNumber *)root[@"enableFocusAirMouse"] boolValue] ? 1u : 0u;
-            } else if ([ud objectForKey:kPrefEnableFocusAirMouse] != nil) {
-                parsed.enableFocusAirMouse = [ud boolForKey:kPrefEnableFocusAirMouse] ? 1u : 0u;
             }
             NSArray *profilesArr = [root[@"profiles"] isKindOfClass:[NSArray class]] ? root[@"profiles"] : nil;
             if (profilesArr) {
@@ -1473,7 +1461,7 @@ static BOOL executeSysctlBatchBlocking(const ShengPenSysctlBatch *batch, BOOL al
 }
 
 // ============================================================================
-// Stylus Event Engine (Unified 3x2 Keys + Air-Mouse Filter + Smooth Scroll)
+// Stylus Event Engine (Unified 3x2 Keys + Dynamic CGEventTap + Smooth Scroll)
 // ============================================================================
 
 @class ShengPenEventEngine;
@@ -1517,16 +1505,14 @@ static BOOL executeSysctlBatchBlocking(const ShengPenSysctlBatch *batch, BOOL al
 @property (nonatomic, assign, readonly) BOOL isRunning;
 @property (nonatomic, assign, readonly) BOOL needsTap;
 @property (nonatomic, assign, readonly) BOOL hidInputObserved;
-- (instancetype)initWithProfile:(const ShengPenProfile *)profile enableFocusAirMouse:(BOOL)enableAirMouse;
+- (instancetype)initWithProfile:(const ShengPenProfile *)profile;
 - (void)updateProfile:(const ShengPenProfile *)profile
-  enableFocusAirMouse:(BOOL)enableAirMouse
       profileSwitched:(BOOL)profileSwitched;
 - (void)syncRunningState;
 - (void)retryHidManagerIfNeeded;
 - (void)syncKernelR2BaselineFromDiag:(const ShengPenKernelDiag *)diag nowMs:(uint64_t)nowMs;
 - (void)stop;
 - (void)handleHidUsage:(uint32_t)usage pressed:(BOOL)pressed;
-- (void)recordPenAirMouseMotion;
 - (void)handleHidDeviceRemoved;
 - (CGEventRef)handleTapEvent:(CGEventRef)event type:(CGEventType)type;
 @end
@@ -1540,31 +1526,17 @@ static void focusPenHidInputCallback(void *context, IOReturn result, void *sende
     IOHIDElementRef elem = IOHIDValueGetElement(value);
     if (!elem) return;
 
+    uint32_t page = IOHIDElementGetUsagePage(elem);
+    if (page != kHIDPage_KeyboardOrKeypad) return;
+
+    uint32_t usage = IOHIDElementGetUsage(elem);
+    if (sheng_pen_key_slot_from_hid_usage(usage) == SHENG_PEN_KEY_NONE) return;
+
     ShengPenEventEngine *engine = bridge.engine;
     if (!engine) return;
 
-    uint32_t page  = IOHIDElementGetUsagePage(elem);
-    uint32_t usage = IOHIDElementGetUsage(elem);
-
-    if (page == kHIDPage_KeyboardOrKeypad) {
-        if (sheng_pen_key_slot_from_hid_usage(usage) == SHENG_PEN_KEY_NONE) return;
-        BOOL pressed = (IOHIDValueGetIntegerValue(value) != 0);
-        [engine handleHidUsage:usage pressed:pressed];
-        return;
-    }
-
-    // Passively observe 0022:4D80/4D81 Mouse interface (UsagePage=1, Usage=2 / Report ID 1)
-    // relative motion to detect Focus key IMU air-mouse reports without ever seizing the device.
-    if (page == kHIDPage_GenericDesktop &&
-        (usage == kHIDUsage_GD_X || usage == kHIDUsage_GD_Y || usage == kHIDUsage_GD_Wheel)) {
-        if (IOHIDValueGetIntegerValue(value) != 0) {
-            IOHIDDeviceRef dev = IOHIDElementGetDevice(elem);
-            if (dev && (IOHIDDeviceConformsTo(dev, kHIDPage_GenericDesktop, kHIDUsage_GD_Mouse) ||
-                        IOHIDDeviceConformsTo(dev, kHIDPage_GenericDesktop, kHIDUsage_GD_Pointer))) {
-                [engine recordPenAirMouseMotion];
-            }
-        }
-    }
+    BOOL pressed = (IOHIDValueGetIntegerValue(value) != 0);
+    [engine handleHidUsage:usage pressed:pressed];
 }
 
 static void focusPenHidRemovalCallback(void *context, IOReturn result, void *sender, IOHIDDeviceRef device) {
@@ -1589,22 +1561,19 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 
 @implementation ShengPenEventEngine {
     ShengPenProfile       _profile;
-    BOOL                  _enableFocusAirMouse;
     ShengPenKeyEngine     _keyEngine;
     ShengPenScrollEngine  _scrollEngine;
     ShengPenButtonGlide   _btnGlide;
-    ShengPenKeyCorrelator  _correlator;
-    ShengPenClickTracker   _clickTracker;
-    ShengPenAirMouseAnchor _airMouseAnchor;
-    os_unfair_lock         _correlatorLock;
+    ShengPenKeyCorrelator _correlator;
+    ShengPenClickTracker  _clickTracker;
+    os_unfair_lock        _correlatorLock;
     CFMachPortRef         _eventTap;
     CFRunLoopSourceRef    _tapSource;
+    CGEventMask           _activeTapMask;
     IOHIDManagerRef       _hidManager;
     ShengPenHidBridge    *_hidBridge;
     dispatch_queue_t      _hidQueue;
     atomic_bool           _hidEverDelivered;
-    atomic_bool           _hidFocusPressed;
-    atomic_uint_least64_t _lastPenAirMouseNs;
     dispatch_source_t     _inertiaTimer;
     dispatch_source_t     _btnGlideTimer;
     dispatch_source_t     _lowerKeyTimer;
@@ -1614,8 +1583,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     uint32_t              _lastKernelR2Count;
     BOOL                  _hasKernelR2Baseline;
     uint64_t              _lastPenKeyDownMs;
-    BOOL                  _cgFocusHeld;
-    BOOL                  _penTipDown;
     BOOL                  _pendingSyntheticUp;
     CGPoint               _pendingSyntheticUpPt;
     int64_t               _pendingSyntheticUpClickCount;
@@ -1624,14 +1591,12 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     BOOL                  _consumedHoldOtherDown;
 }
 
-- (instancetype)initWithProfile:(const ShengPenProfile *)profile enableFocusAirMouse:(BOOL)enableAirMouse {
+- (instancetype)initWithProfile:(const ShengPenProfile *)profile {
     self = [super init];
     if (self) {
         _correlatorLock = OS_UNFAIR_LOCK_INIT;
         atomic_init(&_hidEverDelivered, false);
-        atomic_init(&_hidFocusPressed, false);
-        atomic_init(&_lastPenAirMouseNs, 0ull);
-        _enableFocusAirMouse = enableAirMouse;
+        _activeTapMask = 0;
         if (profile) {
             _profile = *profile;
             sheng_pen_profile_sanitize(&_profile);
@@ -1643,7 +1608,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         sheng_pen_btn_glide_init(&_btnGlide);
         sheng_pen_key_correlator_init(&_correlator);
         sheng_pen_click_tracker_init(&_clickTracker);
-        sheng_pen_air_mouse_anchor_reset(&_airMouseAnchor);
         _hidQueue = dispatch_queue_create("com.unixnu.sheng-pen-dock.hid",
                                           dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
                                                                                   QOS_CLASS_USER_INTERACTIVE, 0));
@@ -1672,8 +1636,36 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 - (BOOL)needsTap {
-    if (!_enableFocusAirMouse) return YES;
     return (sheng_pen_profile_needs_event_tap(&_profile) != 0);
+}
+
+- (CGEventMask)desiredEventTapMask {
+    CGEventMask mask = 0;
+    BOOL needsKeys  = (sheng_pen_profile_needs_key_tap(&_profile) != 0);
+    BOOL needsMouse = (sheng_pen_profile_needs_mouse_tap(&_profile) != 0);
+
+    if (needsKeys) {
+        mask |= CGEventMaskBit(kCGEventKeyDown) |
+                CGEventMaskBit(kCGEventKeyUp);
+    }
+    if (needsMouse) {
+        mask |= CGEventMaskBit(kCGEventLeftMouseDown) |
+                CGEventMaskBit(kCGEventLeftMouseDragged) |
+                CGEventMaskBit(kCGEventLeftMouseUp) |
+                CGEventMaskBit(kCGEventMouseMoved) |
+                CGEventMaskBit(kCGEventTabletProximity) |
+                CGEventMaskBit(kCGEventScrollWheel);
+        if (sheng_pen_profile_has_hold_scroll_button(&_profile) ||
+            _profile.scrollMode == SHENG_PEN_SCROLL_HOLD_BUTTON) {
+            mask |= CGEventMaskBit(kCGEventRightMouseDown) |
+                    CGEventMaskBit(kCGEventRightMouseDragged) |
+                    CGEventMaskBit(kCGEventRightMouseUp) |
+                    CGEventMaskBit(kCGEventOtherMouseDown) |
+                    CGEventMaskBit(kCGEventOtherMouseDragged) |
+                    CGEventMaskBit(kCGEventOtherMouseUp);
+        }
+    }
+    return mask;
 }
 
 - (void)cancelKeyTimerForSlot:(ShengPenKeySlot)slot {
@@ -1712,18 +1704,12 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 - (void)updateProfile:(const ShengPenProfile *)profile
-  enableFocusAirMouse:(BOOL)enableAirMouse
       profileSwitched:(BOOL)profileSwitched {
     if (!profile) return;
     ShengPenProfile clean = *profile;
     sheng_pen_profile_sanitize(&clean);
     BOOL modeChanged = (clean.scrollMode != _profile.scrollMode);
     _profile = clean;
-    _enableFocusAirMouse = enableAirMouse;
-    if (enableAirMouse) {
-        atomic_store(&_lastPenAirMouseNs, 0ull);
-        sheng_pen_air_mouse_anchor_clear_latch(&_airMouseAnchor);
-    }
 
     if (profileSwitched || modeChanged) {
         // H-2: Never wipe _correlator on profile switch so an in-flight physical pen
@@ -1739,25 +1725,89 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         sheng_pen_scroll_engine_init(&_scrollEngine);
         _consumedHoldRightDown = NO;
         _consumedHoldOtherDown = NO;
-        _penTipDown = NO;
     }
     [self syncRunningState];
 }
 
+- (void)teardownEventTapOnly {
+    if (_eventTap) {
+        CGEventTapEnable(_eventTap, false);
+    }
+    if (_tapSource) {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
+        CFRelease(_tapSource);
+        _tapSource = NULL;
+    }
+    if (_eventTap) {
+        CFMachPortInvalidate(_eventTap);
+        CFRelease(_eventTap);
+        _eventTap = NULL;
+    }
+    _activeTapMask = 0;
+}
+
+- (BOOL)installEventTapWithMask:(CGEventMask)mask {
+    [self teardownEventTapOnly];
+    if (mask == 0 || !AXIsProcessTrusted()) return NO;
+
+    _eventTap = CGEventTapCreate(kCGSessionEventTap,
+                                 kCGHeadInsertEventTap,
+                                 kCGEventTapOptionDefault,
+                                 mask,
+                                 eventTapCallback,
+                                 (__bridge void *)self);
+    if (!_eventTap) {
+        return NO;
+    }
+
+    _tapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, _eventTap, 0);
+    if (!_tapSource) {
+        CFMachPortInvalidate(_eventTap);
+        CFRelease(_eventTap);
+        _eventTap = NULL;
+        return NO;
+    }
+
+    CFRunLoopAddSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
+    CGEventTapEnable(_eventTap, true);
+    _activeTapMask = mask;
+    return YES;
+}
+
 - (void)syncRunningState {
-    if (!self.needsTap || !AXIsProcessTrusted()) {
+    CGEventMask desiredMask = [self desiredEventTapMask];
+    if (desiredMask == 0 || !AXIsProcessTrusted()) {
         [self stop];
         return;
     }
+    BOOL needsKeys = (sheng_pen_profile_needs_key_tap(&_profile) != 0);
     if (!_eventTap) {
         [self start];
-    } else if (!_hidManager && CGPreflightListenEventAccess()) {
-        [self startHidManagerIfPossible];
+        return;
+    }
+    if (_activeTapMask != desiredMask) {
+        // Reconfigure tap mask cleanly when profile capabilities change (e.g.
+        // Tablet <-> Drawing mode) without wiping _correlator (preserves H-2).
+        if (![self installEventTapWithMask:desiredMask]) {
+            [self stopHidManager];
+            return;
+        }
+    }
+    if (needsKeys) {
+        if (!_hidManager && CGPreflightListenEventAccess()) {
+            [self startHidManagerIfPossible];
+        }
+    } else {
+        [self stopHidManager];
     }
 }
 
 - (void)retryHidManagerIfNeeded {
     if (!_eventTap || !CGPreflightListenEventAccess()) return;
+    if (!sheng_pen_profile_needs_key_tap(&_profile)) {
+        [self stopHidManager];
+        return;
+    }
     if (!_hidManager || !atomic_load(&_hidEverDelivered)) {
         [self stopHidManager];
         [self startHidManagerIfPossible];
@@ -1766,15 +1816,42 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 
 - (void)startHidManagerIfPossible {
     if (_hidManager) return;
-    // Strictly passive kIOHIDOptionsTypeNone (NEVER seize hardware!)
+    // Strictly passive Keyboard-only matching (UsagePage=0x07 / Report 2 for 0022:4D80/4D81)
+    // so high-rate relative pointer reports never wake ShengPenDock. Never seize hardware.
     IOHIDManagerRef mgr = IOHIDManagerCreate(kCFAllocatorDefault, kIOHIDOptionsTypeNone);
     if (!mgr) return;
 
-    NSArray *criteria = @[
-        @{ @kIOHIDVendorIDKey: @(kPenVidXiaomi), @kIOHIDProductIDKey: @(kPenPidM80p) },
-        @{ @kIOHIDVendorIDKey: @(kPenVidXiaomi), @kIOHIDProductIDKey: @(kPenPidP81c) }
+    NSArray *deviceCriteria = @[
+        @{
+            @kIOHIDVendorIDKey: @(kPenVidXiaomi),
+            @kIOHIDProductIDKey: @(kPenPidM80p),
+            @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop),
+            @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Keyboard)
+        },
+        @{
+            @kIOHIDVendorIDKey: @(kPenVidXiaomi),
+            @kIOHIDProductIDKey: @(kPenPidP81c),
+            @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop),
+            @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Keyboard)
+        }
     ];
-    IOHIDManagerSetDeviceMatchingMultiple(mgr, (__bridge CFArrayRef)criteria);
+    IOHIDManagerSetDeviceMatchingMultiple(mgr, (__bridge CFArrayRef)deviceCriteria);
+
+    NSArray *inputCriteria = @[
+        @{
+            @kIOHIDElementUsagePageKey: @(kHIDPage_KeyboardOrKeypad),
+            @kIOHIDElementUsageKey: @(SHENG_PEN_HID_KEY_LOWER)
+        },
+        @{
+            @kIOHIDElementUsagePageKey: @(kHIDPage_KeyboardOrKeypad),
+            @kIOHIDElementUsageKey: @(SHENG_PEN_HID_KEY_UPPER)
+        },
+        @{
+            @kIOHIDElementUsagePageKey: @(kHIDPage_KeyboardOrKeypad),
+            @kIOHIDElementUsageKey: @(SHENG_PEN_HID_KEY_FOCUS)
+        }
+    ];
+    IOHIDManagerSetInputValueMatchingMultiple(mgr, (__bridge CFArrayRef)inputCriteria);
 
     IOReturn openRc = IOHIDManagerOpen(mgr, kIOHIDOptionsTypeNone);
     if (openRc != kIOReturnSuccess) {
@@ -1816,16 +1893,14 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (_eventTap) return;
     if (!AXIsProcessTrusted()) return;
 
+    CGEventMask mask = [self desiredEventTapMask];
+    if (mask == 0) return;
+
     os_unfair_lock_lock(&_correlatorLock);
     sheng_pen_key_correlator_init(&_correlator);
     os_unfair_lock_unlock(&_correlatorLock);
     atomic_store(&_hidEverDelivered, false);
-    atomic_store(&_hidFocusPressed, false);
-    atomic_store(&_lastPenAirMouseNs, 0ull);
     _lastPenKeyDownMs = 0ull;
-    _cgFocusHeld = NO;
-    _penTipDown = NO;
-    sheng_pen_air_mouse_anchor_reset(&_airMouseAnchor);
     sheng_pen_scroll_engine_init(&_scrollEngine);
     [self cancelAllKeyTimersAndResetEngine:YES];
 
@@ -1839,49 +1914,16 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         _hasKernelR2Baseline = NO;
     }
 
-    [self startHidManagerIfPossible];
+    if (sheng_pen_profile_needs_key_tap(&_profile)) {
+        [self startHidManagerIfPossible];
+    }
 
     _consumedHoldRightDown = NO;
     _consumedHoldOtherDown = NO;
 
-    CGEventMask mask =
-        CGEventMaskBit(kCGEventLeftMouseDown) |
-        CGEventMaskBit(kCGEventLeftMouseDragged) |
-        CGEventMaskBit(kCGEventLeftMouseUp) |
-        CGEventMaskBit(kCGEventRightMouseDown) |
-        CGEventMaskBit(kCGEventRightMouseDragged) |
-        CGEventMaskBit(kCGEventRightMouseUp) |
-        CGEventMaskBit(kCGEventOtherMouseDown) |
-        CGEventMaskBit(kCGEventOtherMouseDragged) |
-        CGEventMaskBit(kCGEventOtherMouseUp) |
-        CGEventMaskBit(kCGEventMouseMoved) |
-        CGEventMaskBit(kCGEventTabletProximity) |
-        CGEventMaskBit(kCGEventKeyDown) |
-        CGEventMaskBit(kCGEventKeyUp) |
-        CGEventMaskBit(kCGEventScrollWheel);
-
-    _eventTap = CGEventTapCreate(kCGSessionEventTap,
-                                 kCGHeadInsertEventTap,
-                                 kCGEventTapOptionDefault,
-                                 mask,
-                                 eventTapCallback,
-                                 (__bridge void *)self);
-    if (!_eventTap) {
+    if (![self installEventTapWithMask:mask]) {
         [self stopHidManager];
-        return;
     }
-
-    _tapSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, _eventTap, 0);
-    if (!_tapSource) {
-        CFMachPortInvalidate(_eventTap);
-        CFRelease(_eventTap);
-        _eventTap = NULL;
-        [self stopHidManager];
-        return;
-    }
-
-    CFRunLoopAddSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
-    CGEventTapEnable(_eventTap, true);
 }
 
 - (void)stop {
@@ -1892,36 +1934,19 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     [self applyScrollOutput:&cancelOut];
     [self stopInertiaTimer];
     [self flushPendingSyntheticLeftUp];
-    if (_eventTap) {
-        CGEventTapEnable(_eventTap, false);
-    }
-    if (_tapSource) {
-        CFRunLoopRemoveSource(CFRunLoopGetMain(), _tapSource, kCFRunLoopCommonModes);
-        CFRelease(_tapSource);
-        _tapSource = NULL;
-    }
-    if (_eventTap) {
-        CFMachPortInvalidate(_eventTap);
-        CFRelease(_eventTap);
-        _eventTap = NULL;
-    }
+    [self teardownEventTapOnly];
     [self stopHidManager];
 
     os_unfair_lock_lock(&_correlatorLock);
     sheng_pen_key_correlator_init(&_correlator);
     os_unfair_lock_unlock(&_correlatorLock);
     atomic_store(&_hidEverDelivered, false);
-    atomic_store(&_hidFocusPressed, false);
-    atomic_store(&_lastPenAirMouseNs, 0ull);
     _lastPenKeyDownMs = 0ull;
-    _cgFocusHeld = NO;
-    _penTipDown = NO;
     _consumedHoldRightDown = NO;
     _consumedHoldOtherDown = NO;
     sheng_pen_scroll_engine_init(&_scrollEngine);
     sheng_pen_btn_glide_init(&_btnGlide);
     sheng_pen_click_tracker_init(&_clickTracker);
-    sheng_pen_air_mouse_anchor_reset(&_airMouseAnchor);
 }
 
 - (void)startButtonGlideTimer {
@@ -2036,17 +2061,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     }
 }
 
-- (void)recordPenAirMouseMotion {
-    atomic_store_explicit(&_lastPenAirMouseNs, monotonicNowNs(), memory_order_release);
-}
-
 - (void)handleHidUsage:(uint32_t)usage pressed:(BOOL)pressed {
     ShengPenKeySlot slot = sheng_pen_key_slot_from_hid_usage(usage);
     if (slot == SHENG_PEN_KEY_NONE) return;
     atomic_store_explicit(&_hidEverDelivered, true, memory_order_release);
-    if (slot == SHENG_PEN_KEY_FOCUS) {
-        atomic_store_explicit(&_hidFocusPressed, pressed ? true : false, memory_order_release);
-    }
     uint64_t nowMs = monotonicNowMs();
 
     os_unfair_lock_lock(&_correlatorLock);
@@ -2076,15 +2094,11 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     os_unfair_lock_lock(&_correlatorLock);
     sheng_pen_key_correlator_init(&_correlator);
     os_unfair_lock_unlock(&_correlatorLock);
-    atomic_store_explicit(&_hidFocusPressed, false, memory_order_release);
-    atomic_store_explicit(&_lastPenAirMouseNs, 0ull, memory_order_release);
 
     __weak ShengPenEventEngine *weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         ShengPenEventEngine *strongSelf = weakSelf;
         if (!strongSelf) return;
-        strongSelf->_cgFocusHeld = NO;
-        sheng_pen_air_mouse_anchor_reset(&strongSelf->_airMouseAnchor);
         [strongSelf cancelAllKeyTimersAndResetEngine:YES];
     });
 }
@@ -2490,9 +2504,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         &_correlator, slot, isKeyDown ? 1 : 0, isAutoRepeat ? 1 : 0, nowMs);
     os_unfair_lock_unlock(&_correlatorLock);
     if (matched) {
-        if (slot == SHENG_PEN_KEY_FOCUS) {
-            _cgFocusHeld = isKeyDown;
-        }
         if (isKeyDown && !isAutoRepeat) {
             _lastPenKeyDownMs = nowMs;
         } else if (!isKeyDown && !atomic_load(&_hidEverDelivered)) {
@@ -2527,9 +2538,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
                     &_correlator, slot, 1, 0, nowMs);
                 os_unfair_lock_unlock(&_correlatorLock);
                 if (matched) {
-                    if (slot == SHENG_PEN_KEY_FOCUS) {
-                        _cgFocusHeld = YES;
-                    }
                     _lastPenKeyDownMs = nowMs;
                     return YES;
                 }
@@ -2554,15 +2562,23 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         sheng_pen_btn_glide_init(&_btnGlide);
         _consumedHoldRightDown = NO;
         _consumedHoldOtherDown = NO;
-        _cgFocusHeld = NO;
-        _penTipDown = NO;
-        sheng_pen_air_mouse_anchor_reset(&_airMouseAnchor);
         if (!atomic_load(&_hidEverDelivered)) {
             [self refreshKernelR2BaselineNow];
         }
         if (_eventTap) {
             CGEventTapEnable(_eventTap, true);
         }
+        return event;
+    }
+
+    // Zero-overhead fast path for high-frequency MouseMoved events:
+    // 1 branch returning event immediately when not in hover/drag scroll
+    // (zero locks, zero syscalls, zero cursor warping).
+    if (type == kCGEventMouseMoved &&
+        !_scrollEngine.holdHoverMode &&
+        (_scrollEngine.state == SHENG_SCROLL_STATE_IDLE ||
+         _scrollEngine.state == SHENG_SCROLL_STATE_INERTIA) &&
+        !sheng_pen_key_engine_is_hold_scroll_active(&_keyEngine)) {
         return event;
     }
 
@@ -2578,7 +2594,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (type == kCGEventTabletProximity) {
         int64_t enterProx = CGEventGetIntegerValueField(event, kCGTabletProximityEventEnterProximity);
         if (enterProx == 0) {
-            _penTipDown = NO;
             ShengPenScrollOutput proxOut;
             sheng_pen_scroll_on_proximity_leave(&_scrollEngine, nowMs, &proxOut);
             [self applyScrollOutput:&proxOut];
@@ -2618,8 +2633,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         os_unfair_lock_unlock(&_correlatorLock);
 
         BOOL bindingActive = (sheng_pen_key_binding_is_active(&_profile.keys[slot]) != 0);
-        BOOL focusAirMouseTrack = (slot == SHENG_PEN_KEY_FOCUS && !_enableFocusAirMouse);
-        if (!bindingActive && !slotAlreadyIntercepted && !focusAirMouseTrack) {
+        if (!bindingActive && !slotAlreadyIntercepted) {
             return event;
         }
 
@@ -2628,12 +2642,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         if (![self matchFocusPenKeyEventForSlot:slot isKeyDown:isKeyDown isAutoRepeat:isRepeat nowMs:nowMs]) {
             // Originated from Xiaomi Magnetic Keyboard Cover or another keyboard -> passthrough!
             return event;
-        }
-
-        if (isKeyDown && !isRepeat && slot == SHENG_PEN_KEY_FOCUS &&
-            !_enableFocusAirMouse && !_airMouseAnchor.anchorLatched) {
-            CGPoint curPt = [self currentCursorPoint];
-            sheng_pen_air_mouse_anchor_record_normal(&_airMouseAnchor, curPt.x, curPt.y);
         }
 
         ShengPenKeyEngineOutput kOut;
@@ -2656,8 +2664,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 
         if (isDown) {
             if (!holdScroll) {
-                CGPoint pt = CGEventGetLocation(event);
-                sheng_pen_air_mouse_anchor_record_normal(&_airMouseAnchor, pt.x, pt.y);
                 return event;
             }
             if (isRight) _consumedHoldRightDown = YES;
@@ -2666,8 +2672,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         }
         if (isDrag) {
             if (!holdScroll) {
-                CGPoint pt = CGEventGetLocation(event);
-                sheng_pen_air_mouse_anchor_record_normal(&_airMouseAnchor, pt.x, pt.y);
                 return event;
             }
             [self cancelButtonGlide];
@@ -2685,70 +2689,16 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
             _consumedHoldOtherDown = NO;
             return NULL;
         }
-        CGPoint pt = CGEventGetLocation(event);
-        sheng_pen_air_mouse_anchor_record_normal(&_airMouseAnchor, pt.x, pt.y);
         return event;
     }
 
-    // 2. Focus Air-Mouse Default-OFF Visual Cursor Lock on non-tablet MouseMoved
-    if (type == kCGEventMouseMoved) {
-        CGPoint loc = CGEventGetLocation(event);
-        if (_enableFocusAirMouse) {
-            sheng_pen_air_mouse_anchor_record_normal(&_airMouseAnchor, loc.x, loc.y);
-        } else {
-            BOOL focusHeld = (_keyEngine.slots[SHENG_PEN_KEY_FOCUS].active != 0u ||
-                              _cgFocusHeld ||
-                              atomic_load_explicit(&_hidFocusPressed, memory_order_acquire));
-            uint64_t lastAirNs = atomic_load_explicit(&_lastPenAirMouseNs, memory_order_acquire);
-            BOOL isTabletPoint = NO;
-            uint64_t nowNs = 0ull;
-            int64_t dx = 0;
-            int64_t dy = 0;
-            if (focusHeld || lastAirNs != 0ull) {
-                int64_t subtype = CGEventGetIntegerValueField(event, kCGMouseEventSubtype);
-                isTabletPoint = (subtype == kCGEventMouseSubtypeTabletPoint ||
-                                 subtype == kCGEventMouseSubtypeTabletProximity);
-                nowNs = (lastAirNs != 0ull) ? monotonicNowNs() : 0ull;
-                if (lastAirNs != 0ull && nowNs > lastAirNs &&
-                    (nowNs - lastAirNs) > SHENG_PEN_AIR_MOUSE_SUPPRESS_NS) {
-                    uint_least64_t expected = lastAirNs;
-                    atomic_compare_exchange_strong(&_lastPenAirMouseNs, &expected, 0ull);
-                    lastAirNs = 0ull;
-                }
-                dx = CGEventGetIntegerValueField(event, kCGMouseEventDeltaX);
-                dy = CGEventGetIntegerValueField(event, kCGMouseEventDeltaY);
-            }
-            ShengPenAirMouseFilterOutput airOut;
-            sheng_pen_air_mouse_filter_step(&_airMouseAnchor,
-                                            0,
-                                            isTabletPoint ? 1 : 0,
-                                            _penTipDown ? 1 : 0,
-                                            focusHeld ? 1 : 0,
-                                            nowNs,
-                                            lastAirNs,
-                                            loc.x,
-                                            loc.y,
-                                            dx,
-                                            dy,
-                                            &airOut);
-            if (airOut.suppress) {
-                if (airOut.warp) {
-                    (void)CGWarpMouseCursorPosition(CGPointMake((CGFloat)airOut.warpX, (CGFloat)airOut.warpY));
-                    (void)CGAssociateMouseAndMouseCursorPosition(true);
-                }
-                return NULL;
-            }
-        }
-    }
-
-    // 3. Smooth stylus scroll engine (Hold-Button & Smart Touch-Drag)
+    // 2. Smooth stylus scroll engine (Hold-Button & Smart Touch-Drag)
     if (type == kCGEventLeftMouseDown) {
         [self cancelButtonGlide];
         [self flushPendingSyntheticLeftUp];
         int64_t subtype = CGEventGetIntegerValueField(event, kCGMouseEventSubtype);
         BOOL isStylus = (subtype == kCGEventMouseSubtypeTabletPoint ||
                          subtype == kCGEventMouseSubtypeTabletProximity);
-        if (isStylus) _penTipDown = YES;
 
         BOOL holdScroll = [self isHoldScrollKeyHeld];
         CGEventFlags flags = CGEventGetFlags(event);
@@ -2758,7 +2708,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
                                     kCGEventFlagMaskControl)) != 0);
 
         CGPoint pt = CGEventGetLocation(event);
-        sheng_pen_air_mouse_anchor_record_normal(&_airMouseAnchor, pt.x, pt.y);
         NSString *bundleId = nil;
         NSString *axRole = nil;
         BOOL axEditable = NO;
@@ -2784,10 +2733,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 
     if (type == kCGEventLeftMouseDragged || type == kCGEventMouseMoved) {
         BOOL isDragged = (type == kCGEventLeftMouseDragged);
-        if (isDragged) {
-            CGPoint dragPt = CGEventGetLocation(event);
-            sheng_pen_air_mouse_anchor_record_normal(&_airMouseAnchor, dragPt.x, dragPt.y);
-        }
         BOOL holdScroll = [self isHoldScrollKeyHeld];
         if (!isDragged && holdScroll && _btnGlide.active) {
             // L-1: Cancel active button glide when HOLD_SCROLL starts hover scroll
@@ -2827,9 +2772,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     }
 
     if (type == kCGEventLeftMouseUp) {
-        _penTipDown = NO;
-        CGPoint upPt = CGEventGetLocation(event);
-        sheng_pen_air_mouse_anchor_record_normal(&_airMouseAnchor, upPt.x, upPt.y);
         if (_scrollEngine.state == SHENG_SCROLL_STATE_IDLE) {
             return event;
         }
@@ -3015,7 +2957,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 - (void)settingsDidRequestWriteKernelFeel:(const ShengPenKernelFeelConfig *)feel
                                  forLabel:(NSString *)label;
 - (void)settingsDidToggleShowPercent:(BOOL)enabled;
-- (void)settingsDidToggleFocusAirMouse:(BOOL)enabled;
 - (void)settingsDidToggleAutoStart:(BOOL)enabled;
 - (void)settingsDidRequestRecheckPermissions;
 @end
@@ -3104,7 +3045,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 
 // Bottom Global Strip
 @property (nonatomic, strong) NSButton *showPercentCheck;
-@property (nonatomic, strong) NSButton *focusAirMouseCheck;
 @property (nonatomic, strong) NSButton *autoStartCheck;
 @property (nonatomic, strong) NSTextField *permStatusLabel;
 @property (nonatomic, strong) NSButton *openAxBtn;
@@ -3588,19 +3528,13 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.showPercentCheck = [NSButton checkboxWithTitle:@"菜单栏显示电量数字 (22pt 零占地)"
                                                  target:self
                                                  action:@selector(globalToggleChanged:)];
-    self.showPercentCheck.frame = NSMakeRect(16, 448, 240, 20);
+    self.showPercentCheck.frame = NSMakeRect(16, 448, 250, 20);
     [root addSubview:self.showPercentCheck];
-
-    self.focusAirMouseCheck = [NSButton checkboxWithTitle:@"启用焦点键隔空鼠标 (原生行为)"
-                                                   target:self
-                                                   action:@selector(globalToggleChanged:)];
-    self.focusAirMouseCheck.frame = NSMakeRect(268, 448, 240, 20);
-    [root addSubview:self.focusAirMouseCheck];
 
     self.autoStartCheck = [NSButton checkboxWithTitle:@"开机自动启动"
                                                target:self
                                                action:@selector(globalToggleChanged:)];
-    self.autoStartCheck.frame = NSMakeRect(536, 448, 160, 20);
+    self.autoStartCheck.frame = NSMakeRect(284, 448, 160, 20);
     [root addSubview:self.autoStartCheck];
 
     self.permStatusLabel = [NSTextField labelWithString:@"正在检测辅助功能与输入监控状态…"];
@@ -3832,10 +3766,8 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
         self.writeKernelBtn.enabled = canEditKernel;
     }
 
-    self.showPercentCheck.state   = showPercent ? NSControlStateValueOn : NSControlStateValueOff;
-    self.focusAirMouseCheck.state = (store ? store->enableFocusAirMouse : _store.enableFocusAirMouse)
-        ? NSControlStateValueOn : NSControlStateValueOff;
-    self.autoStartCheck.state     = autoStart ? NSControlStateValueOn : NSControlStateValueOff;
+    self.showPercentCheck.state = showPercent ? NSControlStateValueOn : NSControlStateValueOff;
+    self.autoStartCheck.state   = autoStart ? NSControlStateValueOn : NSControlStateValueOff;
 
     BOOL axTrusted = AXIsProcessTrusted();
     BOOL listenGranted = CGPreflightListenEventAccess() ? YES : NO;
@@ -3843,7 +3775,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
         if (listenGranted) {
             if (engineRunning) {
                 self.permStatusLabel.stringValue = hidObserved
-                    ? @"✓ 辅助功能已授权 · ✓ 输入监控已授权（HID 隔离与隔空锁止运行中）"
+                    ? @"✓ 辅助功能已授权 · ✓ 输入监控已授权（按键隔离运行中）"
                     : @"✓ 辅助功能已授权 · ✓ 输入监控已授权（事件引擎运行中）";
             } else {
                 self.permStatusLabel.stringValue = @"✓ 辅助功能已授权 · ✓ 输入监控已授权（事件引擎零开销待机）";
@@ -3851,21 +3783,21 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
             self.permStatusLabel.textColor = [NSColor systemGreenColor];
         } else {
             if (engineRunning) {
-                self.permStatusLabel.stringValue = @"✓ 辅助功能已授权 · ⚠ 输入监控未授权（焦点键锁止可用，授权更精准）";
+                self.permStatusLabel.stringValue = @"✓ 辅助功能已授权 · 输入监控未授权（可选，授权后隔离更精准）";
             } else {
-                self.permStatusLabel.stringValue = @"✓ 辅助功能已授权 · ⚠ 输入监控未授权（事件引擎零开销待机）";
+                self.permStatusLabel.stringValue = @"✓ 辅助功能已授权 · 输入监控未授权（事件引擎零开销待机）";
             }
-            self.permStatusLabel.textColor = [NSColor systemOrangeColor];
+            self.permStatusLabel.textColor = [NSColor systemGreenColor];
         }
     } else {
         self.permStatusLabel.stringValue = listenGranted
             ? @"⚠ 辅助功能未授权 · ✓ 输入监控已授权（需授权辅助功能以启用引擎）"
-            : @"⚠ 辅助功能未授权 · ⚠ 输入监控未授权（请先授予辅助功能权限）";
+            : @"⚠ 辅助功能未授权 · 输入监控未授权（请先授予辅助功能权限）";
         self.permStatusLabel.textColor = [NSColor systemOrangeColor];
     }
     self.permStatusLabel.toolTip =
-        @"辅助功能：驱动情景按键映射、笔触滚动与按住焦点键时的指针视觉锁止。\n"
-        @"输入监控：被动监听 0022:4D80 HID 报文（绝不独占设备），可精确捕获焦点键按下前后的隔空鼠标报点并零延迟隔离磁吸键盘。";
+        @"辅助功能：驱动情景按键映射与笔触滚动（绘图模式零鼠标事件拦截）。\n"
+        @"输入监控（可选）：仅被动监听 0022:4D80 键盘接口（Report 2），零延迟隔离磁吸键盘。";
 }
 
 // --- NSTableViewDataSource & NSTableViewDelegate ---
@@ -4204,9 +4136,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     BOOL on = (sender.state == NSControlStateValueOn);
     if (sender == self.showPercentCheck) {
         [self.delegate settingsDidToggleShowPercent:on];
-    } else if (sender == self.focusAirMouseCheck) {
-        _store.enableFocusAirMouse = on ? 1u : 0u;
-        [self.delegate settingsDidToggleFocusAirMouse:on];
     } else if (sender == self.autoStartCheck) {
         [self.delegate settingsDidToggleAutoStart:on];
     }
@@ -4279,7 +4208,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 @property (nonatomic, strong) NSMenuItem *profilesHeaderItem;
 @property (nonatomic, strong) NSMenuItem *profilesEndSeparator;
 @property (nonatomic, strong) NSMenuItem *showPercentItem;
-@property (nonatomic, strong) NSMenuItem *focusAirMouseItem;
 @property (nonatomic, strong) NSMenuItem *notifyToggleItem;
 @property (nonatomic, strong) NSMenuItem *autoStartItem;
 @property (nonatomic, strong) NSMenuItem *pairNowItem;
@@ -4352,8 +4280,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     (void)notification;
     [[NSUserDefaults standardUserDefaults] registerDefaults:@{
         kPrefShowBatteryPercent:  @YES,
-        kPrefEnableNotifications: @YES,
-        kPrefEnableFocusAirMouse: @NO
+        kPrefEnableNotifications: @YES
     }];
 
     _sysctlQueue = dispatch_queue_create("com.unixnu.sheng-pen-dock.sysctl",
@@ -4383,8 +4310,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.ble.delegate = self;
 
     const ShengPenProfile *active = sheng_pen_store_active_profile(&_profileStore);
-    self.eventEngine = [[ShengPenEventEngine alloc] initWithProfile:active
-                                                enableFocusAirMouse:(_profileStore.enableFocusAirMouse != 0u)];
+    self.eventEngine = [[ShengPenEventEngine alloc] initWithProfile:active];
     self.eventEngine.delegate = self;
     [self.eventEngine syncRunningState];
 
@@ -4564,12 +4490,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
                                                keyEquivalent:@""];
     self.showPercentItem.target = self;
     [self.menu addItem:self.showPercentItem];
-
-    self.focusAirMouseItem = [[NSMenuItem alloc] initWithTitle:@"焦点键隔空鼠标"
-                                                        action:@selector(toggleFocusAirMouse:)
-                                                 keyEquivalent:@""];
-    self.focusAirMouseItem.target = self;
-    [self.menu addItem:self.focusAirMouseItem];
 
     self.notifyToggleItem = [[NSMenuItem alloc] initWithTitle:@"磁吸与低电量提醒"
                                                        action:@selector(toggleNotifications:)
@@ -4820,7 +4740,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 
     BOOL showPct = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefShowBatteryPercent];
     self.showPercentItem.state   = showPct ? NSControlStateValueOn : NSControlStateValueOff;
-    self.focusAirMouseItem.state = _profileStore.enableFocusAirMouse ? NSControlStateValueOn : NSControlStateValueOff;
     self.autoStartItem.state     = isLaunchAgentEnabled() ? NSControlStateValueOn : NSControlStateValueOff;
     self.notifyToggleItem.state  = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefEnableNotifications]
         ? NSControlStateValueOn : NSControlStateValueOff;
@@ -4947,9 +4866,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     const ShengPenProfile *active = sheng_pen_store_active_profile(&_profileStore);
     if (!active) return;
 
-    [self.eventEngine updateProfile:active
-                enableFocusAirMouse:(_profileStore.enableFocusAirMouse != 0u)
-                    profileSwitched:YES];
+    [self.eventEngine updateProfile:active profileSwitched:YES];
     [self syncSettingsWindowUi];
     [self updateUiFromSnapshot:&_lastSnap view:&_lastView];
 
@@ -5027,12 +4944,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [self refreshNow];
 }
 
-- (void)toggleFocusAirMouse:(id)sender {
-    (void)sender;
-    BOOL nextVal = (_profileStore.enableFocusAirMouse == 0u);
-    [self settingsDidToggleFocusAirMouse:nextVal];
-}
-
 - (void)toggleNotifications:(id)sender {
     (void)sender;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
@@ -5056,9 +4967,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     saveProfileStoreToDefaults(&_profileStore);
 
     const ShengPenProfile *active = sheng_pen_store_active_profile(&_profileStore);
-    [self.eventEngine updateProfile:active
-                enableFocusAirMouse:(_profileStore.enableFocusAirMouse != 0u)
-                    profileSwitched:profileSwitched];
+    [self.eventEngine updateProfile:active profileSwitched:profileSwitched];
     [self syncSettingsWindowUi];
     [self updateUiFromSnapshot:&_lastSnap view:&_lastView];
 }
@@ -5079,18 +4988,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kPrefShowBatteryPercent];
     _hasIconCache = NO;
     [self updateStatusBarIconForView:&_lastView];
-    [self refreshNow];
-    [self syncSettingsWindowUi];
-}
-
-- (void)settingsDidToggleFocusAirMouse:(BOOL)enabled {
-    _profileStore.enableFocusAirMouse = enabled ? 1u : 0u;
-    _profileStoreRevision++;
-    saveProfileStoreToDefaults(&_profileStore);
-    const ShengPenProfile *active = sheng_pen_store_active_profile(&_profileStore);
-    [self.eventEngine updateProfile:active
-                enableFocusAirMouse:enabled
-                    profileSwitched:NO];
     [self refreshNow];
     [self syncSettingsWindowUi];
 }
@@ -5141,10 +5038,11 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [rep appendFormat:@"BLE HID: connected=%u vid=0x%04x pid=0x%04x batt=%d transport=\"%s\" product=\"%s\" serial=\"%s\"\n",
      s->bleConnected, s->bleVid, s->blePid, s->bleBattery, s->bleTransport, s->bleProduct, s->bleSerial];
     if (active) {
-        [rep appendFormat:@"ActiveProfile: id=%s count=%u focusAirMouse=%u axTrusted=%d listenAccess=%d needsTap=%d running=%d hidObs=%d\n",
-         active->id, _profileStore.count, _profileStore.enableFocusAirMouse,
+        [rep appendFormat:@"ActiveProfile: id=%s count=%u axTrusted=%d listenAccess=%d needsTap=%d needsMouseTap=%d running=%d hidObs=%d\n",
+         active->id, _profileStore.count,
          AXIsProcessTrusted() ? 1 : 0, CGPreflightListenEventAccess() ? 1 : 0,
          self.eventEngine.needsTap ? 1 : 0,
+         sheng_pen_profile_needs_mouse_tap(active),
          self.eventEngine.isRunning ? 1 : 0, self.eventEngine.hidInputObserved ? 1 : 0];
         [rep appendFormat:@"ProfileConfig: longPressMs=%u scrollMode=%d natural=%u momentum=%u speed=%.1f thresh=%.0f keys=[(s=%d,l=%d),(s=%d,l=%d),(s=%d,l=%d)]\n",
          active->longPressMs, (int)active->scrollMode, active->naturalScroll, active->momentumEnabled,

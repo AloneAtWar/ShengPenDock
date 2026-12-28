@@ -1,14 +1,13 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Pure C11/C++20 Profile-centric configuration store, v2->v3 migration,
-// unified 3-button independent Short/Long Press state machine (6 action slots),
-// Focus Pen 80 ms HID key correlator, Focus key IMU air-mouse suppression
-// classifier, AXRole/Bundle smart drag scroll bypass, continuous scroll &
-// momentum phase state machine, sliding-window velocity estimator, post-scroll
-// refractory filter, proximity-leave recovery, double-click tracker, continuous
-// & impulse button smooth-scroll glide, Focus air-mouse visual cursor anchor
-// freeze, and allowlisted kernel sysctl diff/batch builder for
-// ShengPenDock.app v1.0.0 (Xiaomi Focus Pen 1st-Gen M80p on
-// UniXNU-sheng macOS 27.3).
+// tolerant v3 JSON deserializer, unified 3-button independent Short/Long Press
+// state machine (6 action slots), Focus Pen 80 ms HID key correlator, dynamic
+// event-tap mask classifier, AXRole/Bundle smart drag scroll bypass, continuous
+// scroll & momentum phase state machine, sliding-window velocity estimator,
+// post-scroll refractory filter, proximity-leave recovery, double-click
+// tracker, continuous & impulse button smooth-scroll glide, and allowlisted
+// kernel sysctl diff/batch builder for ShengPenDock.app v1.0.0
+// (Xiaomi Focus Pen 1st-Gen M80p on UniXNU-sheng macOS 27.3).
 // Zero macOS framework dependencies; exhaustively host-tested under ASan/UBSan.
 #ifndef SHENG_PEN_SETTINGS_CORE_H
 #define SHENG_PEN_SETTINGS_CORE_H
@@ -17,6 +16,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #ifdef __cplusplus
@@ -39,10 +39,6 @@ extern "C" {
 // Maximum correlation window (ms) between Focus Pen IOHIDManager / kernel r2
 // report and the corresponding CGEventTap key event.
 #define SHENG_PEN_KEY_CORRELATE_WINDOW_MS   80ull
-
-// Maximum suppression window (ns) after a 0022:4D80 Mouse HID report when
-// Focus Air-Mouse is disabled (default OFF).
-#define SHENG_PEN_AIR_MOUSE_SUPPRESS_NS     80000000ull
 
 // Profile store constants (v3.0.0)
 #define SHENG_PEN_STORE_VERSION             3u
@@ -258,7 +254,6 @@ typedef struct {
     uint32_t        version;
     uint32_t        count;
     char            activeProfileId[SHENG_PEN_PROFILE_ID_CAP];
-    uint8_t         enableFocusAirMouse; // default 0 (OFF -> suppress air-mouse drift)
     ShengPenProfile profiles[SHENG_PEN_MAX_PROFILES];
 } ShengPenProfileStore;
 
@@ -413,22 +408,6 @@ typedef struct {
     uint8_t                  hasTarget;
     ShengPenKernelFeelConfig latestTarget;
 } ShengPenSysctlCoalescer;
-
-typedef struct {
-    uint8_t hasLastNormal;
-    double  lastNormalX;
-    double  lastNormalY;
-    uint8_t anchorLatched;
-    double  anchorX;
-    double  anchorY;
-} ShengPenAirMouseAnchor;
-
-typedef struct {
-    uint8_t suppress;
-    uint8_t warp;
-    double  warpX;
-    double  warpY;
-} ShengPenAirMouseFilterOutput;
 
 // ============================================================================
 // Primitive Helpers (UTF-8 Boundary-Safe Copy & Clamping)
@@ -642,13 +621,26 @@ static inline int sheng_pen_profile_has_hold_scroll_button(const ShengPenProfile
     return 0;
 }
 
-static inline int sheng_pen_profile_needs_event_tap(const ShengPenProfile *p) {
+static inline int sheng_pen_profile_needs_key_tap(const ShengPenProfile *p) {
     if (!p) return 0;
-    if (p->scrollMode != SHENG_PEN_SCROLL_OFF) return 1;
     for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
         if (sheng_pen_key_binding_is_active(&p->keys[s])) return 1;
     }
     return 0;
+}
+
+// Returns 1 only when the active profile requires mouse/drag/move/proximity
+// tapping (scrollMode != OFF or any key slot bound to HOLD_SCROLL). Returns 0
+// in default Drawing Mode so pointer/drawing streams incur literally 0 overhead.
+static inline int sheng_pen_profile_needs_mouse_tap(const ShengPenProfile *p) {
+    if (!p) return 0;
+    if (p->scrollMode != SHENG_PEN_SCROLL_OFF) return 1;
+    return sheng_pen_profile_has_hold_scroll_button(p);
+}
+
+static inline int sheng_pen_profile_needs_event_tap(const ShengPenProfile *p) {
+    if (!p) return 0;
+    return (sheng_pen_profile_needs_mouse_tap(p) || sheng_pen_profile_needs_key_tap(p)) ? 1 : 0;
 }
 
 static inline int sheng_pen_store_find_index(const ShengPenProfileStore *store, const char *id) {
@@ -663,7 +655,6 @@ static inline int sheng_pen_store_find_index(const ShengPenProfileStore *store, 
 static inline void sheng_pen_store_sanitize(ShengPenProfileStore *store) {
     if (!store) return;
     store->version = SHENG_PEN_STORE_VERSION;
-    store->enableFocusAirMouse = store->enableFocusAirMouse ? 1u : 0u;
     store->activeProfileId[SHENG_PEN_PROFILE_ID_CAP - 1u] = '\0';
 
     if (store->count > SHENG_PEN_MAX_PROFILES) {
@@ -748,7 +739,6 @@ static inline void sheng_pen_store_init_default(ShengPenProfileStore *store) {
     memset(store, 0, sizeof(*store));
     store->version = SHENG_PEN_STORE_VERSION;
     store->count = 2u;
-    store->enableFocusAirMouse = 0u;
     sheng_pen_profile_init_tablet(&store->profiles[0]);
     sheng_pen_profile_init_drawing(&store->profiles[1]);
     sheng_pen_copy_str(store->activeProfileId, sizeof(store->activeProfileId), SHENG_PEN_PROFILE_ID_TABLET);
@@ -792,9 +782,6 @@ static inline const ShengPenProfile *sheng_pen_store_cycle_next(ShengPenProfileS
 
 static inline int sheng_pen_store_needs_event_tap(const ShengPenProfileStore *store) {
     if (!store) return 0;
-    // When Focus air-mouse suppression is enabled (enableFocusAirMouse == 0, default),
-    // the passive CGEventTap must stay active to filter IMU drift MouseMoved events.
-    if (!store->enableFocusAirMouse) return 1;
     const ShengPenProfile *active = sheng_pen_store_active_profile(store);
     return sheng_pen_profile_needs_event_tap(active);
 }
@@ -1186,8 +1173,8 @@ static inline void sheng_pen_key_engine_on_down(ShengPenKeyEngine *eng,
     st->generation++;
 
     // Case 3 (shortAction == NONE && longAction == NONE):
-    // Track slot.active = 1 during physical hold (so Focus key hold still
-    // informs air-mouse suppression and B2-1 r2 resync), emitting NONE.
+    // Track slot.active = 1 during physical hold (so B2-1 r2 resync stays
+    // balanced across profile switches), emitting NONE.
     if (b->shortAction == SHENG_ACT_NONE && b->longAction == SHENG_ACT_NONE) {
         st->instantFired = 1u;
         if (out) *out = res;
@@ -1387,132 +1374,6 @@ static inline void sheng_pen_key_engine_reset_all(ShengPenKeyEngine *eng,
     if (out_cancel_timers)    *out_cancel_timers = cancel_timers;
     if (out_stop_glide)       *out_stop_glide = stop_glide;
     if (out_stop_hold_scroll) *out_stop_hold_scroll = stop_hold;
-}
-
-// ============================================================================
-// Focus Key IMU Air-Mouse Default-OFF Suppression Classifier
-// ============================================================================
-
-// Decide whether a kCGEventMouseMoved event should be suppressed as Xiaomi
-// Focus Pen BLE Report ID 1 IMU air-mouse cursor drift.
-// Returns 1 to suppress, 0 to pass through untouched.
-static inline int sheng_pen_should_suppress_air_mouse(int enable_focus_air_mouse,
-                                                      int is_tablet_point_event,
-                                                      int pen_touching_screen,
-                                                      int focus_key_held,
-                                                      uint64_t now_ns,
-                                                      uint64_t last_pen_air_mouse_ns) {
-    if (enable_focus_air_mouse) return 0;
-    if (is_tablet_point_event || pen_touching_screen) return 0;
-    if (focus_key_held) return 1;
-    if (last_pen_air_mouse_ns > 0ull &&
-        now_ns >= last_pen_air_mouse_ns &&
-        (now_ns - last_pen_air_mouse_ns) <= SHENG_PEN_AIR_MOUSE_SUPPRESS_NS) {
-        return 1;
-    }
-    return 0;
-}
-
-static inline void sheng_pen_air_mouse_anchor_reset(ShengPenAirMouseAnchor *anchor) {
-    if (!anchor) return;
-    memset(anchor, 0, sizeof(*anchor));
-}
-
-static inline void sheng_pen_air_mouse_anchor_clear_latch(ShengPenAirMouseAnchor *anchor) {
-    if (!anchor) return;
-    anchor->anchorLatched = 0u;
-    anchor->anchorX = 0.0;
-    anchor->anchorY = 0.0;
-}
-
-static inline void sheng_pen_air_mouse_anchor_record_normal(ShengPenAirMouseAnchor *anchor,
-                                                            double x,
-                                                            double y) {
-    if (!anchor) return;
-    anchor->anchorLatched = 0u;
-    anchor->anchorX = 0.0;
-    anchor->anchorY = 0.0;
-    if (isfinite(x) && isfinite(y)) {
-        anchor->hasLastNormal = 1u;
-        anchor->lastNormalX = x;
-        anchor->lastNormalY = y;
-    }
-}
-
-// Evaluate one kCGEventMouseMoved against the Focus Air-Mouse suppression filter
-// and maintain the exact pre-movement cursor anchor so macOS WindowServer can
-// visually freeze the hardware cursor via CGWarpMouseCursorPosition(anchor).
-static inline void sheng_pen_air_mouse_filter_step(ShengPenAirMouseAnchor *anchor,
-                                                   int enable_focus_air_mouse,
-                                                   int is_tablet_point_event,
-                                                   int pen_touching_screen,
-                                                   int focus_key_held,
-                                                   uint64_t now_ns,
-                                                   uint64_t last_pen_air_mouse_ns,
-                                                   double loc_x,
-                                                   double loc_y,
-                                                   int64_t delta_x,
-                                                   int64_t delta_y,
-                                                   ShengPenAirMouseFilterOutput *out) {
-    ShengPenAirMouseFilterOutput res;
-    memset(&res, 0, sizeof(res));
-
-    const int suppress = sheng_pen_should_suppress_air_mouse(
-        enable_focus_air_mouse,
-        is_tablet_point_event,
-        pen_touching_screen,
-        focus_key_held,
-        now_ns,
-        last_pen_air_mouse_ns);
-
-    if (!suppress) {
-        if (anchor) {
-            sheng_pen_air_mouse_anchor_record_normal(anchor, loc_x, loc_y);
-        }
-        if (out) *out = res;
-        return;
-    }
-
-    res.suppress = 1u;
-    if (anchor) {
-        if (!anchor->anchorLatched) {
-            double ax = loc_x;
-            double ay = loc_y;
-            if (anchor->hasLastNormal &&
-                isfinite(anchor->lastNormalX) &&
-                isfinite(anchor->lastNormalY)) {
-                ax = anchor->lastNormalX;
-                ay = anchor->lastNormalY;
-            } else if (isfinite(loc_x) && isfinite(loc_y)) {
-                const double pre_x = loc_x - (double)delta_x;
-                const double pre_y = loc_y - (double)delta_y;
-                if (isfinite(pre_x) && isfinite(pre_y)) {
-                    ax = pre_x;
-                    ay = pre_y;
-                }
-            }
-            if (isfinite(ax) && isfinite(ay)) {
-                anchor->anchorLatched = 1u;
-                anchor->anchorX = ax;
-                anchor->anchorY = ay;
-            }
-        }
-        if (anchor->anchorLatched &&
-            isfinite(anchor->anchorX) &&
-            isfinite(anchor->anchorY)) {
-            res.warp = 1u;
-            res.warpX = anchor->anchorX;
-            res.warpY = anchor->anchorY;
-        }
-    } else if (isfinite(loc_x) && isfinite(loc_y)) {
-        const double pre_x = loc_x - (double)delta_x;
-        const double pre_y = loc_y - (double)delta_y;
-        res.warp = 1u;
-        res.warpX = isfinite(pre_x) ? pre_x : loc_x;
-        res.warpY = isfinite(pre_y) ? pre_y : loc_y;
-    }
-
-    if (out) *out = res;
 }
 
 // ============================================================================
@@ -2126,7 +1987,7 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
 
 // Guard B2-2 self-heal on kCGEventMouseMoved: while an active stylus drag scroll
 // is in progress (PENDING/SCROLLING, !holdHoverMode), ignore stray non-stylus
-// MouseMoved events (e.g. trackpad brush or BLE air-mouse) if the physical left
+// MouseMoved events (e.g. trackpad brush or auxiliary mouse) if the physical left
 // mouse button is still pressed; only allow B2-2 self-heal when the left button
 // is actually up or the move originated from the stylus hover stream.
 static inline int sheng_pen_scroll_should_ignore_stray_move(const ShengPenScrollEngine *eng,
@@ -2759,6 +2620,493 @@ static inline int sheng_pen_sysctl_coalescer_prepare_batch(const ShengPenSysctlC
         return 0;
     }
     sheng_pen_sysctl_build_diff_batch(&c->latestTarget, live_current, current_valid_mask, out_batch);
+    return 1;
+}
+
+// ============================================================================
+// Forward/Backward-Tolerant Pure-C ShengPenProfileStoreV3 JSON Deserializer
+// (Silently skips any unknown fields so legacy or future keys load cleanly)
+// ============================================================================
+
+static inline void sheng_pen_json_skip_ws(const char **pp) {
+    const char *p = *pp;
+    while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+    *pp = p;
+}
+
+static inline int sheng_pen_json_hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+    if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+    return -1;
+}
+
+static inline void sheng_pen_json_append_utf8(char *dst, size_t dst_cap, size_t *pos, uint32_t cp) {
+    if (!dst || dst_cap == 0u || !pos) return;
+    unsigned char tmp[4];
+    size_t n = 0u;
+    if (cp < 0x80u) {
+        tmp[0] = (unsigned char)cp;
+        n = 1u;
+    } else if (cp < 0x800u) {
+        tmp[0] = (unsigned char)(0xC0u | (cp >> 6));
+        tmp[1] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 2u;
+    } else if (cp < 0x10000u) {
+        tmp[0] = (unsigned char)(0xE0u | (cp >> 12));
+        tmp[1] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[2] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 3u;
+    } else if (cp <= 0x10FFFFu) {
+        tmp[0] = (unsigned char)(0xF0u | (cp >> 18));
+        tmp[1] = (unsigned char)(0x80u | ((cp >> 12) & 0x3Fu));
+        tmp[2] = (unsigned char)(0x80u | ((cp >> 6) & 0x3Fu));
+        tmp[3] = (unsigned char)(0x80u | (cp & 0x3Fu));
+        n = 4u;
+    }
+    if (n > 0u && (*pos + n) < dst_cap) {
+        memcpy(dst + *pos, tmp, n);
+        *pos += n;
+    }
+}
+
+static inline int sheng_pen_json_parse_string(const char **pp, char *out, size_t out_cap) {
+    sheng_pen_json_skip_ws(pp);
+    const char *p = *pp;
+    if (*p != '"') return 0;
+    ++p;
+    size_t pos = 0u;
+    while (*p && *p != '"') {
+        unsigned char c = (unsigned char)*p++;
+        if (c < 0x20u) return 0;
+        if (c == '\\') {
+            char esc = *p++;
+            if (!esc) return 0;
+            if (esc == '"' || esc == '\\' || esc == '/') {
+                if (out && out_cap > 0u && pos + 1u < out_cap) out[pos++] = esc;
+            } else if (esc == 'b') {
+                if (out && out_cap > 0u && pos + 1u < out_cap) out[pos++] = '\b';
+            } else if (esc == 'f') {
+                if (out && out_cap > 0u && pos + 1u < out_cap) out[pos++] = '\f';
+            } else if (esc == 'n') {
+                if (out && out_cap > 0u && pos + 1u < out_cap) out[pos++] = '\n';
+            } else if (esc == 'r') {
+                if (out && out_cap > 0u && pos + 1u < out_cap) out[pos++] = '\r';
+            } else if (esc == 't') {
+                if (out && out_cap > 0u && pos + 1u < out_cap) out[pos++] = '\t';
+            } else if (esc == 'u') {
+                uint32_t cp = 0u;
+                for (int i = 0; i < 4; ++i) {
+                    int d = sheng_pen_json_hex_digit(p[i]);
+                    if (d < 0) return 0;
+                    cp = (cp << 4) | (uint32_t)d;
+                }
+                p += 4;
+                if (out && out_cap > 0u) {
+                    sheng_pen_json_append_utf8(out, out_cap, &pos, cp);
+                }
+            } else {
+                return 0;
+            }
+        } else {
+            if (out && out_cap > 0u && pos + 1u < out_cap) {
+                out[pos++] = (char)c;
+            }
+        }
+    }
+    if (*p != '"') return 0;
+    ++p;
+    if (out && out_cap > 0u) {
+        size_t clean_len = sheng_pen_utf8_trim_len(out, pos);
+        out[clean_len] = '\0';
+    }
+    *pp = p;
+    return 1;
+}
+
+static inline int sheng_pen_json_parse_number(const char **pp, double *out_val) {
+    sheng_pen_json_skip_ws(pp);
+    const char *p = *pp;
+    char *end = NULL;
+    if (*p != '-' && (*p < '0' || *p > '9')) return 0;
+    double v = strtod(p, &end);
+    if (!end || end == p) return 0;
+    if (out_val) *out_val = v;
+    *pp = end;
+    return 1;
+}
+
+static inline int sheng_pen_json_parse_bool_or_num(const char **pp, uint8_t *out_bool) {
+    sheng_pen_json_skip_ws(pp);
+    const char *p = *pp;
+    if (strncmp(p, "true", 4u) == 0) {
+        if (out_bool) *out_bool = 1u;
+        *pp = p + 4;
+        return 1;
+    }
+    if (strncmp(p, "false", 5u) == 0) {
+        if (out_bool) *out_bool = 0u;
+        *pp = p + 5;
+        return 1;
+    }
+    double num = 0.0;
+    if (sheng_pen_json_parse_number(pp, &num)) {
+        if (out_bool) *out_bool = (num != 0.0) ? 1u : 0u;
+        return 1;
+    }
+    return 0;
+}
+
+static inline int sheng_pen_json_skip_value(const char **pp, int depth) {
+    if (depth > 16) return 0;
+    sheng_pen_json_skip_ws(pp);
+    const char *p = *pp;
+    if (*p == '"') {
+        return sheng_pen_json_parse_string(pp, NULL, 0u);
+    }
+    if (*p == '{') {
+        ++p;
+        *pp = p;
+        sheng_pen_json_skip_ws(pp);
+        if (**pp == '}') {
+            (*pp)++;
+            return 1;
+        }
+        for (;;) {
+            if (!sheng_pen_json_parse_string(pp, NULL, 0u)) return 0;
+            sheng_pen_json_skip_ws(pp);
+            if (**pp != ':') return 0;
+            (*pp)++;
+            if (!sheng_pen_json_skip_value(pp, depth + 1)) return 0;
+            sheng_pen_json_skip_ws(pp);
+            if (**pp == ',') {
+                (*pp)++;
+                continue;
+            }
+            if (**pp == '}') {
+                (*pp)++;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (*p == '[') {
+        ++p;
+        *pp = p;
+        sheng_pen_json_skip_ws(pp);
+        if (**pp == ']') {
+            (*pp)++;
+            return 1;
+        }
+        for (;;) {
+            if (!sheng_pen_json_skip_value(pp, depth + 1)) return 0;
+            sheng_pen_json_skip_ws(pp);
+            if (**pp == ',') {
+                (*pp)++;
+                continue;
+            }
+            if (**pp == ']') {
+                (*pp)++;
+                return 1;
+            }
+            return 0;
+        }
+    }
+    if (strncmp(p, "true", 4u) == 0) {
+        *pp = p + 4;
+        return 1;
+    }
+    if (strncmp(p, "false", 5u) == 0) {
+        *pp = p + 5;
+        return 1;
+    }
+    if (strncmp(p, "null", 4u) == 0) {
+        *pp = p + 4;
+        return 1;
+    }
+    return sheng_pen_json_parse_number(pp, NULL);
+}
+
+static inline int sheng_pen_json_parse_profile(const char **pp, ShengPenProfile *out_profile) {
+    sheng_pen_json_skip_ws(pp);
+    if (**pp != '{') return 0;
+    (*pp)++;
+
+    ShengPenProfile tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    uint8_t has_id = 0u, has_name = 0u, has_builtin = 0u, has_lp = 0u;
+    uint8_t has_scroll_mode = 0u, has_nat = 0u, has_mom = 0u;
+    uint8_t has_spd = 0u, has_thresh = 0u, has_bypass = 0u;
+    uint8_t has_key_slot[SHENG_PEN_KEY_SLOTS] = { 0u, 0u, 0u, 0u };
+    uint8_t has_kf_sync = 0u, has_kf_hover = 0u, has_kf_lift = 0u, has_kf_slop = 0u, has_kf_pmax = 0u;
+
+    sheng_pen_json_skip_ws(pp);
+    if (**pp == '}') {
+        (*pp)++;
+        return 0;
+    }
+
+    for (;;) {
+        char key[64];
+        if (!sheng_pen_json_parse_string(pp, key, sizeof(key))) return 0;
+        sheng_pen_json_skip_ws(pp);
+        if (**pp != ':') return 0;
+        (*pp)++;
+        sheng_pen_json_skip_ws(pp);
+
+        if (strcmp(key, "id") == 0) {
+            if (!sheng_pen_json_parse_string(pp, tmp.id, sizeof(tmp.id))) return 0;
+            if (tmp.id[0]) has_id = 1u;
+        } else if (strcmp(key, "name") == 0) {
+            if (!sheng_pen_json_parse_string(pp, tmp.name, sizeof(tmp.name))) return 0;
+            has_name = 1u;
+        } else if (strcmp(key, "builtin") == 0) {
+            if (!sheng_pen_json_parse_bool_or_num(pp, &tmp.builtin)) return 0;
+            has_builtin = 1u;
+        } else if (strcmp(key, "longPressMs") == 0) {
+            double v = 0.0;
+            if (!sheng_pen_json_parse_number(pp, &v)) return 0;
+            tmp.longPressMs = (v > 0.0) ? (uint32_t)llround(v) : 0u;
+            has_lp = 1u;
+        } else if (strcmp(key, "scrollMode") == 0) {
+            double v = 0.0;
+            if (!sheng_pen_json_parse_number(pp, &v)) return 0;
+            tmp.scrollMode = sheng_pen_sanitize_scroll_mode((int)llround(v));
+            has_scroll_mode = 1u;
+        } else if (strcmp(key, "naturalScroll") == 0) {
+            if (!sheng_pen_json_parse_bool_or_num(pp, &tmp.naturalScroll)) return 0;
+            has_nat = 1u;
+        } else if (strcmp(key, "momentumEnabled") == 0) {
+            if (!sheng_pen_json_parse_bool_or_num(pp, &tmp.momentumEnabled)) return 0;
+            has_mom = 1u;
+        } else if (strcmp(key, "scrollSpeed") == 0) {
+            if (!sheng_pen_json_parse_number(pp, &tmp.scrollSpeed)) return 0;
+            has_spd = 1u;
+        } else if (strcmp(key, "dragThresholdPx") == 0) {
+            if (!sheng_pen_json_parse_number(pp, &tmp.dragThresholdPx)) return 0;
+            has_thresh = 1u;
+        } else if (strcmp(key, "bypassBundles") == 0) {
+            if (!sheng_pen_json_parse_string(pp, tmp.bypassBundles, sizeof(tmp.bypassBundles))) return 0;
+            has_bypass = 1u;
+        } else if (strcmp(key, "keys") == 0 && **pp == '[') {
+            (*pp)++;
+            sheng_pen_json_skip_ws(pp);
+            if (**pp != ']') {
+                for (;;) {
+                    sheng_pen_json_skip_ws(pp);
+                    if (**pp != '{') {
+                        if (!sheng_pen_json_skip_value(pp, 2)) return 0;
+                    } else {
+                        (*pp)++;
+                        int slot = -1;
+                        ShengPenKeyBinding kb;
+                        memset(&kb, 0, sizeof(kb));
+                        sheng_pen_json_skip_ws(pp);
+                        if (**pp != '}') {
+                            for (;;) {
+                                char kkey[48];
+                                if (!sheng_pen_json_parse_string(pp, kkey, sizeof(kkey))) return 0;
+                                sheng_pen_json_skip_ws(pp);
+                                if (**pp != ':') return 0;
+                                (*pp)++;
+                                sheng_pen_json_skip_ws(pp);
+                                if (strcmp(kkey, "slot") == 0) {
+                                    double v = 0.0;
+                                    if (!sheng_pen_json_parse_number(pp, &v)) return 0;
+                                    slot = (int)llround(v);
+                                } else if (strcmp(kkey, "shortAction") == 0) {
+                                    double v = 0.0;
+                                    if (!sheng_pen_json_parse_number(pp, &v)) return 0;
+                                    kb.shortAction = sheng_pen_sanitize_action((int)llround(v));
+                                } else if (strcmp(kkey, "longAction") == 0) {
+                                    double v = 0.0;
+                                    if (!sheng_pen_json_parse_number(pp, &v)) return 0;
+                                    kb.longAction = sheng_pen_sanitize_action((int)llround(v));
+                                } else if (strcmp(kkey, "shortTargetProfileId") == 0) {
+                                    if (!sheng_pen_json_parse_string(pp, kb.shortTargetProfileId, sizeof(kb.shortTargetProfileId))) return 0;
+                                } else if (strcmp(kkey, "longTargetProfileId") == 0) {
+                                    if (!sheng_pen_json_parse_string(pp, kb.longTargetProfileId, sizeof(kb.longTargetProfileId))) return 0;
+                                } else {
+                                    if (!sheng_pen_json_skip_value(pp, 3)) return 0;
+                                }
+                                sheng_pen_json_skip_ws(pp);
+                                if (**pp == ',') { (*pp)++; continue; }
+                                if (**pp == '}') { (*pp)++; break; }
+                                return 0;
+                            }
+                        } else {
+                            (*pp)++;
+                        }
+                        if (slot > (int)SHENG_PEN_KEY_NONE && slot < (int)SHENG_PEN_KEY_SLOTS) {
+                            tmp.keys[slot] = kb;
+                            has_key_slot[slot] = 1u;
+                        }
+                    }
+                    sheng_pen_json_skip_ws(pp);
+                    if (**pp == ',') { (*pp)++; continue; }
+                    if (**pp == ']') { (*pp)++; break; }
+                    return 0;
+                }
+            } else {
+                (*pp)++;
+            }
+        } else if (strcmp(key, "kernelFeel") == 0 && **pp == '{') {
+            (*pp)++;
+            sheng_pen_json_skip_ws(pp);
+            if (**pp != '}') {
+                for (;;) {
+                    char fkey[48];
+                    if (!sheng_pen_json_parse_string(pp, fkey, sizeof(fkey))) return 0;
+                    sheng_pen_json_skip_ws(pp);
+                    if (**pp != ':') return 0;
+                    (*pp)++;
+                    sheng_pen_json_skip_ws(pp);
+                    if (strcmp(fkey, "syncEnabled") == 0) {
+                        if (!sheng_pen_json_parse_bool_or_num(pp, &tmp.kernelFeel.syncEnabled)) return 0;
+                        has_kf_sync = 1u;
+                    } else if (strcmp(fkey, "hoverMove") == 0) {
+                        double v = 0.0;
+                        if (!sheng_pen_json_parse_number(pp, &v)) return 0;
+                        tmp.kernelFeel.hoverMove = (int32_t)llround(v);
+                        has_kf_hover = 1u;
+                    } else if (strcmp(fkey, "liftDrop") == 0) {
+                        double v = 0.0;
+                        if (!sheng_pen_json_parse_number(pp, &v)) return 0;
+                        tmp.kernelFeel.liftDrop = (int32_t)llround(v);
+                        has_kf_lift = 1u;
+                    } else if (strcmp(fkey, "tapSlop") == 0) {
+                        double v = 0.0;
+                        if (!sheng_pen_json_parse_number(pp, &v)) return 0;
+                        tmp.kernelFeel.tapSlop = (int32_t)llround(v);
+                        has_kf_slop = 1u;
+                    } else if (strcmp(fkey, "pmax") == 0) {
+                        double v = 0.0;
+                        if (!sheng_pen_json_parse_number(pp, &v)) return 0;
+                        tmp.kernelFeel.pmax = (int32_t)llround(v);
+                        has_kf_pmax = 1u;
+                    } else {
+                        if (!sheng_pen_json_skip_value(pp, 3)) return 0;
+                    }
+                    sheng_pen_json_skip_ws(pp);
+                    if (**pp == ',') { (*pp)++; continue; }
+                    if (**pp == '}') { (*pp)++; break; }
+                    return 0;
+                }
+            } else {
+                (*pp)++;
+            }
+        } else {
+            if (!sheng_pen_json_skip_value(pp, 2)) return 0;
+        }
+
+        sheng_pen_json_skip_ws(pp);
+        if (**pp == ',') { (*pp)++; continue; }
+        if (**pp == '}') { (*pp)++; break; }
+        return 0;
+    }
+
+    if (!has_id) return 0;
+
+    ShengPenProfile dst;
+    if (strcmp(tmp.id, SHENG_PEN_PROFILE_ID_DRAWING) == 0) {
+        sheng_pen_profile_init_drawing(&dst);
+    } else {
+        sheng_pen_profile_init_tablet(&dst);
+    }
+    sheng_pen_copy_str(dst.id, sizeof(dst.id), tmp.id);
+    if (has_name) sheng_pen_copy_str(dst.name, sizeof(dst.name), tmp.name);
+    if (has_builtin) {
+        dst.builtin = tmp.builtin ? 1u : 0u;
+    } else {
+        dst.builtin = (strcmp(tmp.id, SHENG_PEN_PROFILE_ID_TABLET) == 0 ||
+                       strcmp(tmp.id, SHENG_PEN_PROFILE_ID_DRAWING) == 0) ? 1u : 0u;
+    }
+    if (has_lp) dst.longPressMs = tmp.longPressMs;
+    for (int s = (int)SHENG_PEN_KEY_LOWER; s < (int)SHENG_PEN_KEY_SLOTS; ++s) {
+        if (has_key_slot[s]) dst.keys[s] = tmp.keys[s];
+    }
+    if (has_scroll_mode) dst.scrollMode = tmp.scrollMode;
+    if (has_nat) dst.naturalScroll = tmp.naturalScroll;
+    if (has_mom) dst.momentumEnabled = tmp.momentumEnabled;
+    if (has_spd) dst.scrollSpeed = tmp.scrollSpeed;
+    if (has_thresh) dst.dragThresholdPx = tmp.dragThresholdPx;
+    if (has_bypass) sheng_pen_copy_str(dst.bypassBundles, sizeof(dst.bypassBundles), tmp.bypassBundles);
+    if (has_kf_sync) dst.kernelFeel.syncEnabled = tmp.kernelFeel.syncEnabled;
+    if (has_kf_hover) dst.kernelFeel.hoverMove = tmp.kernelFeel.hoverMove;
+    if (has_kf_lift) dst.kernelFeel.liftDrop = tmp.kernelFeel.liftDrop;
+    if (has_kf_slop) dst.kernelFeel.tapSlop = tmp.kernelFeel.tapSlop;
+    if (has_kf_pmax) dst.kernelFeel.pmax = tmp.kernelFeel.pmax;
+    sheng_pen_profile_sanitize(&dst);
+
+    if (out_profile) *out_profile = dst;
+    return 1;
+}
+
+static inline int sheng_pen_store_parse_v3_json(const char *json, ShengPenProfileStore *out_store) {
+    if (!json || !out_store) return 0;
+    const char *p = json;
+    sheng_pen_json_skip_ws(&p);
+    if (*p != '{') return 0;
+    ++p;
+
+    ShengPenProfileStore parsed;
+    memset(&parsed, 0, sizeof(parsed));
+    parsed.version = SHENG_PEN_STORE_VERSION;
+
+    sheng_pen_json_skip_ws(&p);
+    if (*p != '}') {
+        for (;;) {
+            char key[64];
+            if (!sheng_pen_json_parse_string(&p, key, sizeof(key))) return 0;
+            sheng_pen_json_skip_ws(&p);
+            if (*p != ':') return 0;
+            ++p;
+            sheng_pen_json_skip_ws(&p);
+
+            if (strcmp(key, "activeProfileId") == 0) {
+                if (!sheng_pen_json_parse_string(&p, parsed.activeProfileId, sizeof(parsed.activeProfileId))) {
+                    return 0;
+                }
+            } else if (strcmp(key, "profiles") == 0 && *p == '[') {
+                ++p;
+                sheng_pen_json_skip_ws(&p);
+                if (*p != ']') {
+                    for (;;) {
+                        ShengPenProfile prof;
+                        if (sheng_pen_json_parse_profile(&p, &prof)) {
+                            if (parsed.count < SHENG_PEN_MAX_PROFILES) {
+                                parsed.profiles[parsed.count++] = prof;
+                            }
+                        } else {
+                            return 0;
+                        }
+                        sheng_pen_json_skip_ws(&p);
+                        if (*p == ',') { ++p; continue; }
+                        if (*p == ']') { ++p; break; }
+                        return 0;
+                    }
+                } else {
+                    ++p;
+                }
+            } else {
+                // Unknown or deprecated top-level fields are silently skipped.
+                if (!sheng_pen_json_skip_value(&p, 1)) return 0;
+            }
+
+            sheng_pen_json_skip_ws(&p);
+            if (*p == ',') { ++p; continue; }
+            if (*p == '}') { ++p; break; }
+            return 0;
+        }
+    } else {
+        ++p;
+    }
+
+    sheng_pen_json_skip_ws(&p);
+    if (*p != '\0') return 0;
+
+    sheng_pen_store_sanitize(&parsed);
+    *out_store = parsed;
     return 1;
 }
 
