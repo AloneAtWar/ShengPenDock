@@ -6,7 +6,7 @@
 // momentum phase state machine, sliding-window velocity estimator, post-scroll
 // refractory filter, proximity-leave recovery, double-click tracker, continuous
 // & impulse button smooth-scroll glide, and allowlisted kernel sysctl diff/batch
-// builder for ShengPenDock.app v3.0.0 (Xiaomi Focus Pen 1st-Gen M80p on
+// builder for ShengPenDock.app v3.0.1 (Xiaomi Focus Pen 1st-Gen M80p on
 // UniXNU-sheng macOS 27.3).
 // Zero macOS framework dependencies; exhaustively host-tested under ASan/UBSan.
 #ifndef SHENG_PEN_SETTINGS_CORE_H
@@ -59,7 +59,7 @@ extern "C" {
 // Scroll engine tuning bounds & inertia physics constants
 #define SHENG_PEN_SENSITIVITY_MIN           0.5
 #define SHENG_PEN_SENSITIVITY_MAX           3.0
-#define SHENG_PEN_SENSITIVITY_DEFAULT       1.0
+#define SHENG_PEN_SENSITIVITY_DEFAULT       1.2
 
 #define SHENG_PEN_DRAG_THRESHOLD_MIN        3.0
 #define SHENG_PEN_DRAG_THRESHOLD_MAX        24.0
@@ -94,18 +94,20 @@ extern "C" {
 #define SHENG_PEN_BTN_HOLD_MIN_VEL_PTS      1100.0
 #define SHENG_PEN_BTN_HOLD_MAX_VEL_PTS      2100.0
 #define SHENG_PEN_BTN_HOLD_RAMP_MS          90.0
-#define SHENG_PEN_BTN_HOLD_RELEASE_DECAY    16.0
-#define SHENG_PEN_BTN_HOLD_STOP_VEL_PTS     45.0
+#define SHENG_PEN_BTN_HOLD_QUICK_TAP_MS     160ull
+#define SHENG_PEN_BTN_HOLD_RELEASE_DECAY    7.5
+#define SHENG_PEN_BTN_HOLD_MIN_COAST_DECAY  3.2
+#define SHENG_PEN_BTN_HOLD_STOP_VEL_PTS     25.0
 
 // Live kernel feel sysctl parameter bounds (kern.unixnu_pen_*)
-// Aligned with UniXNU-sheng BootDiagExport.c (LOW-3: lift_drop max = 90)
+// Aligned with UniXNU-sheng BootDiagExport.c (lift_drop 0..90, tap_slop 0..200)
 #define SHENG_PEN_SYSCTL_HOVER_MOVE_MIN     0
 #define SHENG_PEN_SYSCTL_HOVER_MOVE_MAX     1
 #define SHENG_PEN_SYSCTL_LIFT_DROP_MIN      0
 #define SHENG_PEN_SYSCTL_LIFT_DROP_MAX      90
 #define SHENG_PEN_SYSCTL_LIFT_DROP_DEFAULT  55
 #define SHENG_PEN_SYSCTL_TAP_SLOP_MIN       0
-#define SHENG_PEN_SYSCTL_TAP_SLOP_MAX       300
+#define SHENG_PEN_SYSCTL_TAP_SLOP_MAX       200
 #define SHENG_PEN_SYSCTL_TAP_SLOP_TABLET    90
 #define SHENG_PEN_SYSCTL_TAP_SLOP_DRAWING   40
 #define SHENG_PEN_SYSCTL_PMAX_MIN           1024
@@ -232,7 +234,7 @@ typedef struct {
     uint8_t syncEnabled;
     int32_t hoverMove;  // 0..1
     int32_t liftDrop;   // 0..90
-    int32_t tapSlop;    // 0..300
+    int32_t tapSlop;    // 0..200
     int32_t pmax;       // 1024..16383
 } ShengPenKernelFeelConfig;
 
@@ -373,6 +375,7 @@ typedef enum {
 typedef struct {
     uint8_t           active;
     uint8_t           phaseOpen;
+    uint8_t           momentumPhaseOpen;
     uint8_t           held;
     ShengPenGlideMode mode;
     int               scrollDown;
@@ -384,16 +387,19 @@ typedef struct {
     int32_t           emittedDy;
     double            accumDy;
     double            holdVel;
+    double            coastDecay;
 } ShengPenButtonGlide;
 
 typedef struct {
-    uint8_t             emitCancelPrev;
-    ShengPenScrollPhase prevClosePhase;
-    uint8_t             emitScroll;
-    int32_t             scrollDy;
-    ShengPenScrollPhase scrollPhase;
-    uint8_t             startTimer;
-    uint8_t             stopTimer;
+    uint8_t               emitCancelPrev;
+    ShengPenScrollPhase   prevClosePhase;
+    ShengPenMomentumPhase prevCloseMomentumPhase;
+    uint8_t               emitScroll;
+    int32_t               scrollDy;
+    ShengPenScrollPhase   scrollPhase;
+    ShengPenMomentumPhase momentumPhase;
+    uint8_t               startTimer;
+    uint8_t               stopTimer;
 } ShengPenButtonGlideOutput;
 
 typedef struct {
@@ -1979,6 +1985,24 @@ static inline void sheng_pen_scroll_on_move(ShengPenScrollEngine *eng,
     if (out) *out = res;
 }
 
+// Guard B2-2 self-heal on kCGEventMouseMoved: while an active stylus drag scroll
+// is in progress (PENDING/SCROLLING, !holdHoverMode), ignore stray non-stylus
+// MouseMoved events (e.g. trackpad brush or BLE air-mouse) if the physical left
+// mouse button is still pressed; only allow B2-2 self-heal when the left button
+// is actually up or the move originated from the stylus hover stream.
+static inline int sheng_pen_scroll_should_ignore_stray_move(const ShengPenScrollEngine *eng,
+                                                            int is_dragged,
+                                                            int hold_scroll_key_down,
+                                                            int is_stylus_event,
+                                                            int left_button_down) {
+    if (!eng || is_dragged || hold_scroll_key_down || eng->holdHoverMode) return 0;
+    if (eng->state != SHENG_SCROLL_STATE_PENDING &&
+        eng->state != SHENG_SCROLL_STATE_SCROLLING) {
+        return 0;
+    }
+    return (!is_stylus_event && left_button_down) ? 1 : 0;
+}
+
 static inline void sheng_pen_scroll_on_up(ShengPenScrollEngine *eng,
                                           const ShengPenProfile *profile,
                                           uint64_t now_ms,
@@ -2096,6 +2120,13 @@ static inline void sheng_pen_btn_glide_cancel(ShengPenButtonGlide *g,
             res.emitScroll = 1u;
             res.scrollDy = 0;
             res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
+            res.momentumPhase = SHENG_MOMENTUM_NONE;
+        } else if (g->momentumPhaseOpen) {
+            g->momentumPhaseOpen = 0u;
+            res.emitScroll = 1u;
+            res.scrollDy = 0;
+            res.scrollPhase = SHENG_SCROLL_PHASE_NONE;
+            res.momentumPhase = SHENG_MOMENTUM_END;
         }
         g->active = 0u;
         g->held = 0u;
@@ -2106,6 +2137,7 @@ static inline void sheng_pen_btn_glide_cancel(ShengPenButtonGlide *g,
         g->emittedDy = 0;
         g->accumDy = 0.0;
         g->holdVel = 0.0;
+        g->coastDecay = 0.0;
     }
     if (out) *out = res;
 }
@@ -2127,10 +2159,17 @@ static inline void sheng_pen_btn_glide_start_impulse(ShengPenButtonGlide *g,
         g->phaseOpen = 0u;
         res.emitCancelPrev = 1u;
         res.prevClosePhase = SHENG_SCROLL_PHASE_ENDED;
+        res.prevCloseMomentumPhase = SHENG_MOMENTUM_NONE;
+    } else if (g->momentumPhaseOpen) {
+        g->momentumPhaseOpen = 0u;
+        res.emitCancelPrev = 1u;
+        res.prevClosePhase = SHENG_SCROLL_PHASE_NONE;
+        res.prevCloseMomentumPhase = SHENG_MOMENTUM_END;
     }
 
     g->active = 1u;
     g->phaseOpen = 0u;
+    g->momentumPhaseOpen = 0u;
     g->held = 0u;
     g->mode = SHENG_GLIDE_MODE_IMPULSE;
     g->scrollDown = scroll_down ? 1 : 0;
@@ -2143,6 +2182,7 @@ static inline void sheng_pen_btn_glide_start_impulse(ShengPenButtonGlide *g,
     g->emittedDy = 0;
     g->accumDy = 0.0;
     g->holdVel = 0.0;
+    g->coastDecay = SHENG_PEN_BTN_HOLD_RELEASE_DECAY;
     res.startTimer = 1u;
 
     if (out) *out = res;
@@ -2166,6 +2206,12 @@ static inline void sheng_pen_btn_glide_start_hold(ShengPenButtonGlide *g,
         g->phaseOpen = 0u;
         res.emitCancelPrev = 1u;
         res.prevClosePhase = SHENG_SCROLL_PHASE_ENDED;
+        res.prevCloseMomentumPhase = SHENG_MOMENTUM_NONE;
+    } else if (g->momentumPhaseOpen) {
+        g->momentumPhaseOpen = 0u;
+        res.emitCancelPrev = 1u;
+        res.prevClosePhase = SHENG_SCROLL_PHASE_NONE;
+        res.prevCloseMomentumPhase = SHENG_MOMENTUM_END;
     }
 
     const double spd = sheng_pen_clamp_d(scroll_speed, SHENG_PEN_SENSITIVITY_MIN, SHENG_PEN_SENSITIVITY_MAX);
@@ -2173,6 +2219,7 @@ static inline void sheng_pen_btn_glide_start_hold(ShengPenButtonGlide *g,
 
     g->active = 1u;
     g->phaseOpen = 1u;
+    g->momentumPhaseOpen = 0u;
     g->held = 1u;
     g->mode = SHENG_GLIDE_MODE_HOLD;
     g->scrollDown = scroll_down ? 1 : 0;
@@ -2184,32 +2231,56 @@ static inline void sheng_pen_btn_glide_start_hold(ShengPenButtonGlide *g,
     g->emittedDy = init_dy;
     g->accumDy = 0.0;
     g->holdVel = (scroll_down ? -1.0 : 1.0) * SHENG_PEN_BTN_HOLD_MIN_VEL_PTS * spd;
+    g->coastDecay = SHENG_PEN_BTN_HOLD_RELEASE_DECAY;
 
     res.emitScroll = 1u;
     res.scrollDy = init_dy;
     res.scrollPhase = SHENG_SCROLL_PHASE_BEGAN;
+    res.momentumPhase = SHENG_MOMENTUM_NONE;
     res.startTimer = 1u;
 
     if (out) *out = res;
 }
 
-// Transition continuous held glide into a brief velvety ease-out deceleration tail,
-// concluding cleanly with SHENG_SCROLL_PHASE_ENDED (0) and stopTimer = 1.
+// Transition continuous held glide cleanly from active scroll phase (ENDED, 0)
+// into a native macOS momentum coast tail (MOMENTUM_BEGIN -> CONTINUE -> END).
+// Never accelerates holdVel above the held velocity (fixes low-speed inversion),
+// and tunes coastDecay on quick taps (< 160 ms) to complete smoothly toward
+// >= 360 pt * scrollSpeed.
 static inline void sheng_pen_btn_glide_stop_hold(ShengPenButtonGlide *g,
                                                  uint64_t now_ms,
                                                  ShengPenButtonGlideOutput *out) {
     ShengPenButtonGlideOutput res;
     memset(&res, 0, sizeof(res));
-    if (!g || !g->active || g->mode != SHENG_GLIDE_MODE_HOLD) {
+    if (!g || !g->active || g->mode != SHENG_GLIDE_MODE_HOLD || !g->held) {
         if (out) *out = res;
         return;
     }
+
+    const uint64_t elapsed_ms = (now_ms >= g->startMs) ? (now_ms - g->startMs) : 0ull;
     g->held = 0u;
     g->lastTickMs = now_ms;
-    const double dir = g->scrollDown ? -1.0 : 1.0;
-    if (fabs(g->holdVel) < 900.0) {
-        g->holdVel = dir * 900.0;
+    g->coastDecay = SHENG_PEN_BTN_HOLD_RELEASE_DECAY;
+
+    if (elapsed_ms < SHENG_PEN_BTN_HOLD_QUICK_TAP_MS) {
+        const double v0 = fabs(g->holdVel);
+        const double desired_total = SHENG_PEN_BTN_GLIDE_TOTAL_PT * g->scrollSpeed;
+        const double remaining = desired_total - fabs((double)g->emittedDy);
+        if (remaining > 1.0 && v0 > SHENG_PEN_BTN_HOLD_STOP_VEL_PTS) {
+            const double k = (v0 - SHENG_PEN_BTN_HOLD_STOP_VEL_PTS) / remaining;
+            g->coastDecay = sheng_pen_clamp_d(
+                k, SHENG_PEN_BTN_HOLD_MIN_COAST_DECAY, SHENG_PEN_BTN_HOLD_RELEASE_DECAY);
+        }
     }
+
+    if (g->phaseOpen) {
+        g->phaseOpen = 0u;
+        res.emitScroll = 1u;
+        res.scrollDy = 0;
+        res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
+        res.momentumPhase = SHENG_MOMENTUM_NONE;
+    }
+
     if (out) *out = res;
 }
 
@@ -2222,7 +2293,7 @@ static inline void sheng_pen_btn_glide_stop_hold_for_dir(ShengPenButtonGlide *g,
                                                          ShengPenButtonGlideOutput *out) {
     ShengPenButtonGlideOutput res;
     memset(&res, 0, sizeof(res));
-    if (!g || !g->active || g->mode != SHENG_GLIDE_MODE_HOLD) {
+    if (!g || !g->active || g->mode != SHENG_GLIDE_MODE_HOLD || !g->held) {
         if (out) *out = res;
         return;
     }
@@ -2256,36 +2327,62 @@ static inline void sheng_pen_btn_glide_tick(ShengPenButtonGlide *g,
             const double vel_mag = (SHENG_PEN_BTN_HOLD_MIN_VEL_PTS +
                                     (SHENG_PEN_BTN_HOLD_MAX_VEL_PTS - SHENG_PEN_BTN_HOLD_MIN_VEL_PTS) * ramp) * g->scrollSpeed;
             g->holdVel = dir * vel_mag;
-        } else {
-            g->holdVel *= exp(-SHENG_PEN_BTN_HOLD_RELEASE_DECAY * dt_sec);
-            if (fabs(g->holdVel) < SHENG_PEN_BTN_HOLD_STOP_VEL_PTS) {
-                g->active = 0u;
-                g->accumDy = 0.0;
-                g->holdVel = 0.0;
-                res.stopTimer = 1u;
-                if (g->phaseOpen) {
-                    g->phaseOpen = 0u;
-                    res.emitScroll = 1u;
-                    res.scrollDy = 0;
-                    res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
+
+            g->accumDy += g->holdVel * dt_sec;
+            const int32_t step = (int32_t)trunc(g->accumDy);
+            g->accumDy -= (double)step;
+            if (step != 0) {
+                g->emittedDy += step;
+                res.emitScroll = 1u;
+                res.scrollDy = step;
+                res.momentumPhase = SHENG_MOMENTUM_NONE;
+                if (!g->phaseOpen) {
+                    g->phaseOpen = 1u;
+                    res.scrollPhase = SHENG_SCROLL_PHASE_BEGAN;
+                } else {
+                    res.scrollPhase = SHENG_SCROLL_PHASE_CHANGED;
                 }
-                if (out) *out = res;
-                return;
             }
+            if (out) *out = res;
+            return;
         }
 
+        // Released: native macOS momentum coast tail (MOMENTUM_BEGIN -> CONTINUE -> END)
         g->accumDy += g->holdVel * dt_sec;
         const int32_t step = (int32_t)trunc(g->accumDy);
         g->accumDy -= (double)step;
-        if (step != 0) {
+
+        const double decay_rate = (g->coastDecay > 0.1) ? g->coastDecay : SHENG_PEN_BTN_HOLD_RELEASE_DECAY;
+        g->holdVel *= exp(-decay_rate * dt_sec);
+
+        if (fabs(g->holdVel) < SHENG_PEN_BTN_HOLD_STOP_VEL_PTS) {
+            g->active = 0u;
+            g->accumDy = 0.0;
+            g->holdVel = 0.0;
+            res.stopTimer = 1u;
+            if (g->momentumPhaseOpen) {
+                g->momentumPhaseOpen = 0u;
+                res.emitScroll = 1u;
+                res.scrollDy = 0;
+                res.scrollPhase = SHENG_SCROLL_PHASE_NONE;
+                res.momentumPhase = SHENG_MOMENTUM_END;
+            } else if (g->phaseOpen) {
+                g->phaseOpen = 0u;
+                res.emitScroll = 1u;
+                res.scrollDy = 0;
+                res.scrollPhase = SHENG_SCROLL_PHASE_ENDED;
+                res.momentumPhase = SHENG_MOMENTUM_NONE;
+            }
+        } else if (step != 0) {
             g->emittedDy += step;
             res.emitScroll = 1u;
             res.scrollDy = step;
-            if (!g->phaseOpen) {
-                g->phaseOpen = 1u;
-                res.scrollPhase = SHENG_SCROLL_PHASE_BEGAN;
+            res.scrollPhase = SHENG_SCROLL_PHASE_NONE;
+            if (!g->momentumPhaseOpen) {
+                g->momentumPhaseOpen = 1u;
+                res.momentumPhase = SHENG_MOMENTUM_BEGIN;
             } else {
-                res.scrollPhase = SHENG_SCROLL_PHASE_CHANGED;
+                res.momentumPhase = SHENG_MOMENTUM_CONTINUE;
             }
         }
         if (out) *out = res;

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Comprehensive host unit tests for ShengPenDockCore.h and
-// ShengPenSettingsCore.h (v3.0.0: Profile store CRUD + v2->v3 migration,
+// ShengPenSettingsCore.h (v3.0.1: Profile store CRUD + v2->v3 migration,
 // unified 3-key short/long press state machine, Focus air-mouse default-OFF
 // suppression, 80 ms HID key isolation, AXRole/Bundle smart scroll bypass,
-// continuous scroll & momentum phase balance, button impulse & held glide,
-// and allowlisted kernel sysctl diff batch builder).
+// continuous scroll & momentum phase balance, button impulse & held glide
+// with native momentum handoff, B2-2 stray-move guard, and allowlisted
+// kernel sysctl diff batch builder).
 
 #include <cassert>
 #include <cmath>
@@ -396,7 +397,7 @@ static void test_v3_profile_store_crud_and_limits() {
     assert(tab->keys[SHENG_PEN_KEY_FOCUS].shortAction == SHENG_ACT_SWITCH_PROFILE_NEXT);
     assert(tab->keys[SHENG_PEN_KEY_FOCUS].longAction  == SHENG_ACT_SCREENSHOT);
     assert(tab->scrollMode == SHENG_PEN_SCROLL_TOUCH_DRAG);
-    assert(tab->dragThresholdPx == 10.0 && tab->scrollSpeed == 1.0);
+    assert(tab->dragThresholdPx == 10.0 && tab->scrollSpeed == 1.2);
     assert(tab->naturalScroll == 1u && tab->momentumEnabled == 1u);
     assert(tab->kernelFeel.syncEnabled == 1u && tab->kernelFeel.hoverMove == 0);
     assert(tab->kernelFeel.liftDrop == 55 && tab->kernelFeel.tapSlop == 90 && tab->kernelFeel.pmax == 4095);
@@ -962,23 +963,34 @@ static void test_v3_button_scroll_glide_impulse_and_hold() {
     }
     assert(holdTotal > 300);
 
-    // Release key -> smooth ease-out deceleration concluding with balanced ENDED (0)
+    // Release key -> closes scroll phase with ENDED (0), then native momentum coast to MOMENTUM_END (0)
     sheng_pen_btn_glide_stop_hold(&g, t, &out);
-    assert(g.held == 0u && g.active == 1u);
-    int holdEnded = 0;
-    for (int i = 0; i < 100 && g.active; ++i) {
+    assert(g.held == 0u && g.active == 1u && g.phaseOpen == 0u);
+    assert(out.emitScroll == 1u && out.scrollDy == 0 && out.scrollPhase == SHENG_SCROLL_PHASE_ENDED);
+    assert(out.momentumPhase == SHENG_MOMENTUM_NONE);
+
+    int momBegin = 0, momCont = 0, momEnd = 0;
+    for (int i = 0; i < 200 && g.active; ++i) {
         t += SHENG_PEN_BTN_GLIDE_STEP_MS;
         sheng_pen_btn_glide_tick(&g, t, &out);
         if (out.emitScroll) {
-            if (out.scrollPhase == SHENG_SCROLL_PHASE_ENDED) {
+            assert(out.scrollPhase == SHENG_SCROLL_PHASE_NONE);
+            if (out.momentumPhase == SHENG_MOMENTUM_BEGIN) {
+                assert(out.scrollDy > 0);
+                momBegin++;
+            } else if (out.momentumPhase == SHENG_MOMENTUM_CONTINUE) {
+                assert(out.scrollDy > 0);
+                momCont++;
+            } else if (out.momentumPhase == SHENG_MOMENTUM_END) {
                 assert(out.scrollDy == 0 && out.stopTimer == 1u);
-                holdEnded++;
+                momEnd++;
             } else {
-                assert(out.scrollPhase == SHENG_SCROLL_PHASE_CHANGED && out.scrollDy > 0);
+                assert(false);
             }
         }
     }
-    assert(holdEnded == 1 && g.active == 0u && g.phaseOpen == 0u);
+    assert(momBegin == 1 && momCont > 5 && momEnd == 1);
+    assert(g.active == 0u && g.phaseOpen == 0u && g.momentumPhaseOpen == 0u);
 
     // 3. Cancel mid-hold terminates immediately with balanced ENDED (0)
     sheng_pen_btn_glide_start_hold(&g, 1, 1.2, 6000ull, &out);
@@ -999,7 +1011,7 @@ static void test_v3_sysctl_allowlist_and_diff_batch() {
     int32_t clamped = 0;
     char buf[96];
 
-    // 1. Strict bounds including LOW-3 (lift_drop max == 90), tap_slop max == 300, pmax 1024..16383
+    // 1. Strict bounds including LOW-3 (lift_drop max == 90), tap_slop max == 200, pmax 1024..16383
     assert(sheng_pen_sysctl_validate("kern.unixnu_pen_hover_move", 0, &id, &clamped) == 1 && clamped == 0);
     assert(sheng_pen_sysctl_validate("kern.unixnu_pen_hover_move", 1, &id, &clamped) == 1 && clamped == 1);
     assert(sheng_pen_sysctl_validate("kern.unixnu_pen_hover_move", 2, &id, &clamped) == 0 && clamped == 1);
@@ -1011,8 +1023,8 @@ static void test_v3_sysctl_allowlist_and_diff_batch() {
     assert(sheng_pen_sysctl_validate("kern.unixnu_pen_lift_drop", -1, &id, &clamped) == 0 && clamped == 0);
 
     assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", 0, &id, &clamped) == 1 && clamped == 0);
-    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", 300, &id, &clamped) == 1 && clamped == 300);
-    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", 301, &id, &clamped) == 0 && clamped == 300);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", 200, &id, &clamped) == 1 && clamped == 200);
+    assert(sheng_pen_sysctl_validate("kern.unixnu_pen_tap_slop", 201, &id, &clamped) == 0 && clamped == 200);
 
     assert(sheng_pen_sysctl_validate("kern.unixnu_pen_pmax", 1024, &id, &clamped) == 1 && clamped == 1024);
     assert(sheng_pen_sysctl_validate("kern.unixnu_pen_pmax", 4095, &id, &clamped) == 1 && clamped == 4095);
@@ -1063,7 +1075,7 @@ static void test_v3_sysctl_allowlist_and_diff_batch() {
     assert(batch.count == 4u);
     assert(strcmp(batch.assignments[0], "kern.unixnu_pen_hover_move=1") == 0);
     assert(strcmp(batch.assignments[1], "kern.unixnu_pen_lift_drop=90") == 0);
-    assert(strcmp(batch.assignments[2], "kern.unixnu_pen_tap_slop=300") == 0);
+    assert(strcmp(batch.assignments[2], "kern.unixnu_pen_tap_slop=200") == 0);
     assert(strcmp(batch.assignments[3], "kern.unixnu_pen_pmax=16383") == 0);
 
     // Pressure preset mapping
@@ -1302,19 +1314,279 @@ static void test_v3_l1_simultaneous_2button_glide_direction_match() {
     sheng_pen_btn_glide_stop_hold_for_dir(&g, 1, 1080ull, &out);
     assert(g.active == 1u && g.held == 1u && g.scrollDown == 0);
 
-    // 4. Release Upper (UP) -> stops UP glide smoothly to ENDED (0)
+    // 4. Release Upper (UP) -> closes scroll phase ENDED (0), then momentum coasts to MOMENTUM_END (0)
     sheng_pen_btn_glide_stop_hold_for_dir(&g, 0, 1120ull, &out);
-    assert(g.active == 1u && g.held == 0u);
+    assert(g.active == 1u && g.held == 0u && g.phaseOpen == 0u);
+    assert(out.emitScroll == 1u && out.scrollPhase == SHENG_SCROLL_PHASE_ENDED && out.momentumPhase == SHENG_MOMENTUM_NONE);
     uint64_t t = 1120ull;
-    int ended = 0;
-    for (int i = 0; i < 100 && g.active; ++i) {
+    int momEnd = 0;
+    for (int i = 0; i < 200 && g.active; ++i) {
         t += SHENG_PEN_BTN_GLIDE_STEP_MS;
         sheng_pen_btn_glide_tick(&g, t, &out);
-        if (out.emitScroll && out.scrollPhase == SHENG_SCROLL_PHASE_ENDED) ended++;
+        if (out.emitScroll && out.momentumPhase == SHENG_MOMENTUM_END) momEnd++;
     }
-    assert(ended == 1 && g.active == 0u && g.phaseOpen == 0u);
+    assert(momEnd == 1 && g.active == 0u && g.phaseOpen == 0u && g.momentumPhaseOpen == 0u);
 
     printf("[PASS] test_v3_l1_simultaneous_2button_glide_direction_match\n");
+}
+
+// ============================================================================
+// v3.0.1 Regression Tests (Scroll Smoothness, Momentum Phases, Bounds & Guards)
+// ============================================================================
+
+static void test_v301_button_glide_quick_tap_and_momentum_phases() {
+    ShengPenButtonGlide g;
+    sheng_pen_btn_glide_init(&g);
+    ShengPenButtonGlideOutput out;
+
+    // 1. Quick tap (48 ms < 160 ms) at Tablet default 1.2x speed:
+    //    Verifies BEGAN -> CHANGED* -> ENDED (0) -> MOMENTUM_BEGIN -> MOMENTUM_CONTINUE* -> MOMENTUM_END (0)
+    //    and smooth completion targeting >= 360 * 1.2 = 432 pt feel.
+    sheng_pen_btn_glide_start_hold(&g, 1, SHENG_PEN_SENSITIVITY_DEFAULT, 1000ull, &out);
+    assert(out.emitScroll == 1u && out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN && out.momentumPhase == SHENG_MOMENTUM_NONE);
+    int32_t totalDy = out.scrollDy;
+
+    uint64_t t = 1000ull;
+    for (int i = 0; i < 6; ++i) { // 48 ms quick tap
+        t += SHENG_PEN_BTN_GLIDE_STEP_MS;
+        sheng_pen_btn_glide_tick(&g, t, &out);
+        if (out.emitScroll) {
+            assert(out.scrollPhase == SHENG_SCROLL_PHASE_CHANGED && out.momentumPhase == SHENG_MOMENTUM_NONE);
+            totalDy += out.scrollDy;
+        }
+    }
+
+    sheng_pen_btn_glide_stop_hold(&g, t, &out);
+    assert(out.emitScroll == 1u && out.scrollDy == 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_ENDED && out.momentumPhase == SHENG_MOMENTUM_NONE);
+    assert(g.phaseOpen == 0u && g.momentumPhaseOpen == 0u && g.active == 1u);
+
+    int momBegin = 0, momCont = 0, momEnd = 0;
+    for (int i = 0; i < 300 && g.active; ++i) {
+        t += SHENG_PEN_BTN_GLIDE_STEP_MS;
+        sheng_pen_btn_glide_tick(&g, t, &out);
+        if (out.emitScroll) {
+            assert(out.scrollPhase == SHENG_SCROLL_PHASE_NONE);
+            if (out.momentumPhase == SHENG_MOMENTUM_BEGIN) {
+                assert(out.scrollDy < 0);
+                momBegin++;
+            } else if (out.momentumPhase == SHENG_MOMENTUM_CONTINUE) {
+                assert(out.scrollDy < 0);
+                momCont++;
+            } else if (out.momentumPhase == SHENG_MOMENTUM_END) {
+                assert(out.scrollDy == 0 && out.stopTimer == 1u);
+                momEnd++;
+            } else {
+                assert(false);
+            }
+            totalDy += out.scrollDy;
+        }
+    }
+    assert(momBegin == 1 && momCont > 10 && momEnd == 1);
+    assert(g.active == 0u && g.phaseOpen == 0u && g.momentumPhaseOpen == 0u);
+    // Should smoothly complete near 360 * 1.2 = 432 pt (allow +/- 15% for discrete 8ms steps)
+    assert(totalDy <= -390 && totalDy >= -520);
+
+    // 2. Starting a new hold glide while previous glide is in MOMENTUM cleanly closes
+    //    the prior momentum phase with MOMENTUM_END before emitting new BEGAN!
+    sheng_pen_btn_glide_start_hold(&g, 1, 1.0, 5000ull, &out);
+    sheng_pen_btn_glide_tick(&g, 5016ull, &out);
+    sheng_pen_btn_glide_stop_hold(&g, 5024ull, &out);
+    sheng_pen_btn_glide_tick(&g, 5032ull, &out);
+    assert(out.momentumPhase == SHENG_MOMENTUM_BEGIN && g.momentumPhaseOpen == 1u);
+
+    sheng_pen_btn_glide_start_hold(&g, 0, 1.0, 5040ull, &out);
+    assert(out.emitCancelPrev == 1u && out.prevClosePhase == SHENG_SCROLL_PHASE_NONE);
+    assert(out.prevCloseMomentumPhase == SHENG_MOMENTUM_END);
+    assert(out.emitScroll == 1u && out.scrollPhase == SHENG_SCROLL_PHASE_BEGAN && out.scrollDy > 0);
+    assert(g.phaseOpen == 1u && g.momentumPhaseOpen == 0u);
+
+    // 3. Cancelling mid-momentum closes with balanced MOMENTUM_END (0)
+    sheng_pen_btn_glide_stop_hold(&g, 5064ull, &out);
+    sheng_pen_btn_glide_tick(&g, 5072ull, &out);
+    assert(g.momentumPhaseOpen == 1u);
+    sheng_pen_btn_glide_cancel(&g, &out);
+    assert(out.stopTimer == 1u && out.emitScroll == 1u && out.scrollDy == 0);
+    assert(out.scrollPhase == SHENG_SCROLL_PHASE_NONE && out.momentumPhase == SHENG_MOMENTUM_END);
+    assert(g.active == 0u && g.phaseOpen == 0u && g.momentumPhaseOpen == 0u);
+
+    printf("[PASS] test_v301_button_glide_quick_tap_and_momentum_phases\n");
+}
+
+static void test_v301_button_glide_low_speed_non_inversion() {
+    ShengPenButtonGlide g;
+    sheng_pen_btn_glide_init(&g);
+    ShengPenButtonGlideOutput out;
+
+    // Low speed (0.5x < old 0.82 inversion threshold): held velocity is 550 pt/s -> ~690 pt/s.
+    // Releasing MUST NEVER accelerate holdVel above its held velocity!
+    sheng_pen_btn_glide_start_hold(&g, 1, 0.5, 1000ull, &out);
+    assert(fabs(g.holdVel) <= 550.1);
+    sheng_pen_btn_glide_tick(&g, 1008ull, &out);
+    sheng_pen_btn_glide_tick(&g, 1016ull, &out);
+    const double velBeforeRelease = fabs(g.holdVel);
+    assert(velBeforeRelease < 900.0);
+
+    sheng_pen_btn_glide_stop_hold(&g, 1024ull, &out);
+    assert(fabs(g.holdVel) <= velBeforeRelease + 1e-6);
+    assert(out.emitScroll == 1u && out.scrollPhase == SHENG_SCROLL_PHASE_ENDED);
+
+    // Subsequent momentum ticks strictly decelerate and complete smoothly with balanced phases
+    double prevVel = fabs(g.holdVel);
+    uint64_t t = 1024ull;
+    int momBegin = 0, momEnd = 0;
+    int32_t totalDy = g.emittedDy;
+    for (int i = 0; i < 300 && g.active; ++i) {
+        t += SHENG_PEN_BTN_GLIDE_STEP_MS;
+        sheng_pen_btn_glide_tick(&g, t, &out);
+        assert(fabs(g.holdVel) <= prevVel + 1e-6);
+        prevVel = fabs(g.holdVel);
+        if (out.emitScroll) {
+            if (out.momentumPhase == SHENG_MOMENTUM_BEGIN) momBegin++;
+            else if (out.momentumPhase == SHENG_MOMENTUM_END) momEnd++;
+            totalDy += out.scrollDy;
+        }
+    }
+    assert(momBegin == 1 && momEnd == 1 && g.active == 0u);
+    // At 0.5x, 360 * 0.5 = 180 pt target
+    assert(totalDy <= -155 && totalDy >= -240);
+
+    printf("[PASS] test_v301_button_glide_low_speed_non_inversion\n");
+}
+
+static void test_v301_defaults_and_sysctl_bounds() {
+    assert(fabs(SHENG_PEN_SENSITIVITY_DEFAULT - 1.2) < 1e-9);
+    assert(SHENG_PEN_SYSCTL_TAP_SLOP_MAX == 200);
+
+    ShengPenProfileStore store;
+    sheng_pen_store_init_default(&store);
+    assert(fabs(store.profiles[0].scrollSpeed - 1.2) < 1e-9);
+    assert(fabs(store.profiles[1].scrollSpeed - 1.2) < 1e-9);
+
+    store.profiles[0].scrollSpeed = 2.4;
+    assert(sheng_pen_store_reset_builtin(&store, "tablet") == 1);
+    assert(fabs(store.profiles[0].scrollSpeed - 1.2) < 1e-9);
+
+    printf("[PASS] test_v301_defaults_and_sysctl_bounds\n");
+}
+
+static void test_v301_proximity_leave_and_b22_stray_move_guard() {
+    ShengPenProfile p;
+    sheng_pen_profile_init_tablet(&p);
+
+    // 1. Proximity leave cancels PENDING/SCROLLING touch scroll WITHOUT touching an active button glide
+    ShengPenScrollEngine eng;
+    sheng_pen_scroll_engine_init(&eng);
+    ShengPenButtonGlide g;
+    sheng_pen_btn_glide_init(&g);
+    ShengPenScrollOutput sOut;
+    ShengPenButtonGlideOutput gOut;
+
+    sheng_pen_btn_glide_start_hold(&g, 1, 1.2, 1000ull, &gOut);
+    assert(g.active == 1u && g.phaseOpen == 1u);
+    sheng_pen_scroll_on_proximity_leave(&eng, 1016ull, &sOut);
+    // Button glide continues cleanly across proximity leave!
+    sheng_pen_btn_glide_tick(&g, 1024ull, &gOut);
+    assert(g.active == 1u && gOut.emitScroll == 1u && gOut.scrollPhase == SHENG_SCROLL_PHASE_CHANGED);
+    sheng_pen_btn_glide_stop_hold(&g, 1040ull, &gOut);
+    assert(gOut.scrollPhase == SHENG_SCROLL_PHASE_ENDED);
+    sheng_pen_btn_glide_cancel(&g, &gOut);
+    assert(g.active == 0u);
+
+    // 2. B2-2 stray-move guard: ignore non-stylus MouseMoved while left button is still pressed
+    sheng_pen_scroll_on_down(&eng, &p, 300.0, 500.0, 2000ull, SHENG_DRAG_SMART_SCROLL, &sOut);
+    assert(eng.state == SHENG_SCROLL_STATE_PENDING);
+    assert(sheng_pen_scroll_should_ignore_stray_move(&eng, 0, 0, 0, 1) == 1); // stray trackpad/air-mouse -> IGNORE!
+    assert(sheng_pen_scroll_should_ignore_stray_move(&eng, 0, 0, 0, 0) == 0); // physical left up -> allow B2-2 heal
+    assert(sheng_pen_scroll_should_ignore_stray_move(&eng, 0, 0, 1, 1) == 0); // stylus hover move -> allow B2-2 heal
+    assert(sheng_pen_scroll_should_ignore_stray_move(&eng, 1, 0, 0, 1) == 0); // actual drag -> never ignored
+
+    sheng_pen_scroll_on_move(&eng, &p, 300.0, 470.0, 2016ull, 1, 0, &sOut);
+    assert(eng.state == SHENG_SCROLL_STATE_SCROLLING);
+    assert(sheng_pen_scroll_should_ignore_stray_move(&eng, 0, 0, 0, 1) == 1); // stray move during SCROLLING -> IGNORE!
+    assert(sheng_pen_scroll_should_ignore_stray_move(&eng, 0, 0, 0, 0) == 0); // missed LeftUp -> allow B2-2 heal
+    assert(sheng_pen_scroll_should_ignore_stray_move(&eng, 0, 1, 0, 1) == 0); // hold-scroll key down -> never ignored
+
+    // In IDLE, guard returns 0
+    sheng_pen_scroll_on_cancel_all(&eng, &sOut);
+    assert(eng.state == SHENG_SCROLL_STATE_IDLE);
+    assert(sheng_pen_scroll_should_ignore_stray_move(&eng, 0, 0, 0, 1) == 0);
+
+    printf("[PASS] test_v301_proximity_leave_and_b22_stray_move_guard\n");
+}
+
+static void test_v301_button_glide_phase_balance_fuzz() {
+    // 20,000-step deterministic PRNG adversarial fuzzer verifying strict macOS
+    // scrollPhase / momentumPhase state invariants across all glide operations.
+    ShengPenButtonGlide g;
+    sheng_pen_btn_glide_init(&g);
+    uint64_t rng = 0x9E3779B97F4A7C15ull;
+    uint64_t t = 10000ull;
+    int scrollOpen = 0;
+    int momOpen = 0;
+
+    auto verifyEmit = [&](ShengPenScrollPhase sp, ShengPenMomentumPhase mp) {
+        if (sp == SHENG_SCROLL_PHASE_BEGAN) {
+            assert(scrollOpen == 0 && momOpen == 0 && mp == SHENG_MOMENTUM_NONE);
+            scrollOpen = 1;
+        } else if (sp == SHENG_SCROLL_PHASE_CHANGED) {
+            assert(scrollOpen == 1 && momOpen == 0 && mp == SHENG_MOMENTUM_NONE);
+        } else if (sp == SHENG_SCROLL_PHASE_ENDED) {
+            assert(scrollOpen == 1 && momOpen == 0 && mp == SHENG_MOMENTUM_NONE);
+            scrollOpen = 0;
+        } else if (sp == SHENG_SCROLL_PHASE_NONE) {
+            if (mp == SHENG_MOMENTUM_BEGIN) {
+                assert(scrollOpen == 0 && momOpen == 0);
+                momOpen = 1;
+            } else if (mp == SHENG_MOMENTUM_CONTINUE) {
+                assert(scrollOpen == 0 && momOpen == 1);
+            } else if (mp == SHENG_MOMENTUM_END) {
+                assert(scrollOpen == 0 && momOpen == 1);
+                momOpen = 0;
+            }
+        } else {
+            assert(false);
+        }
+    };
+
+    for (int step = 0; step < 20000; ++step) {
+        rng ^= rng >> 12; rng ^= rng << 25; rng ^= rng >> 27;
+        uint64_t r = rng * 0x2545F4914F6CDD1Dull;
+        t += (r % 16ull) + 1ull;
+        uint32_t op = (uint32_t)((r >> 16) % 10u);
+        int dir = (int)((r >> 24) & 1u);
+        double spd = 0.5 + (double)((r >> 28) % 26u) * 0.1;
+
+        ShengPenButtonGlideOutput out;
+        if (op <= 3u) {
+            sheng_pen_btn_glide_tick(&g, t, &out);
+        } else if (op == 4u || op == 5u) {
+            sheng_pen_btn_glide_start_hold(&g, dir, spd, t, &out);
+        } else if (op == 6u) {
+            sheng_pen_btn_glide_stop_hold_for_dir(&g, dir, t, &out);
+        } else if (op == 7u) {
+            sheng_pen_btn_glide_stop_hold(&g, t, &out);
+        } else if (op == 8u) {
+            sheng_pen_btn_glide_start_impulse(&g, dir, t, &out);
+        } else {
+            sheng_pen_btn_glide_cancel(&g, &out);
+        }
+
+        if (out.emitCancelPrev) {
+            verifyEmit(out.prevClosePhase, out.prevCloseMomentumPhase);
+        }
+        if (out.emitScroll) {
+            verifyEmit(out.scrollPhase, out.momentumPhase);
+        }
+    }
+
+    ShengPenButtonGlideOutput finalOut;
+    sheng_pen_btn_glide_cancel(&g, &finalOut);
+    if (finalOut.emitScroll) {
+        verifyEmit(finalOut.scrollPhase, finalOut.momentumPhase);
+    }
+    assert(scrollOpen == 0 && momOpen == 0 && g.active == 0u);
+    printf("[PASS] test_v301_button_glide_phase_balance_fuzz (20,000 steps, 0 imbalances)\n");
 }
 
 int main() {
@@ -1338,6 +1610,11 @@ int main() {
     test_v3_h2_0ms_profile_switch_preserves_correlator_and_b21();
     test_v3_m2_sysctl_coalescer_rapid_switch_convergence();
     test_v3_l1_simultaneous_2button_glide_direction_match();
-    printf("ALL SHENG PEN DOCK + SETTINGS CORE v3.0.0 TESTS PASSED (20/20)\n");
+    test_v301_button_glide_quick_tap_and_momentum_phases();
+    test_v301_button_glide_low_speed_non_inversion();
+    test_v301_defaults_and_sysctl_bounds();
+    test_v301_proximity_leave_and_b22_stray_move_guard();
+    test_v301_button_glide_phase_balance_fuzz();
+    printf("ALL SHENG PEN DOCK + SETTINGS CORE v3.0.1 TESTS PASSED (25/25)\n");
     return 0;
 }

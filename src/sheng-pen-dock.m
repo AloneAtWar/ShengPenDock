@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Clean-room native macOS Menu Bar app & CLI companion (v3.0.0) for Xiaomi
+// Clean-room native macOS Menu Bar app & CLI companion (v3.0.1) for Xiaomi
 // Focus Pen 1st-Gen (M80p, VID 0x0022 PID 0x4D80) on Xiaomi Pad 6S Pro
 // (UniXNU-sheng macOS 27.3).
 //
@@ -791,8 +791,7 @@ static BOOL isAppearanceDark(NSAppearance *appearance) {
 
 static NSImage *makeSchemeDStatusIcon(ShengPenUiStatus status,
                                       int32_t bestBattery,
-                                      BOOL showPercent,
-                                      BOOL isDark) {
+                                      BOOL showPercent) {
     const BOOL isDisconnected = (status == SHENG_PEN_UI_DISCONNECTED);
     const BOOL isCharging     = (status == SHENG_PEN_UI_CHARGING);
     const BOOL isMisaligned   = (status == SHENG_PEN_UI_MISALIGNED);
@@ -800,34 +799,40 @@ static NSImage *makeSchemeDStatusIcon(ShengPenUiStatus status,
                                  bestBattery >= 0 && bestBattery <= SHENG_PEN_LOW_BATT_TRIGGER);
     const BOOL useSemantic    = (isCharging || isLowBatt || isMisaligned);
 
-    NSColor *fgColor = nil;
-    if (useSemantic) {
-        fgColor = isDark ? [NSColor whiteColor] : [NSColor blackColor];
-    } else if (isDisconnected) {
-        fgColor = [[NSColor blackColor] colorWithAlphaComponent:0.45];
-    } else {
-        fgColor = [NSColor blackColor];
-    }
-
-    NSColor *accentColor = fgColor;
-    if (isCharging) {
-        accentColor = isDark
-            ? [NSColor colorWithSRGBRed:0.20 green:0.84 blue:0.39 alpha:1.0]
-            : [NSColor colorWithSRGBRed:0.12 green:0.65 blue:0.27 alpha:1.0];
-    } else if (isLowBatt) {
-        accentColor = isDark
-            ? [NSColor colorWithSRGBRed:1.00 green:0.31 blue:0.27 alpha:1.0]
-            : [NSColor colorWithSRGBRed:0.86 green:0.15 blue:0.15 alpha:1.0];
-    } else if (isMisaligned) {
-        accentColor = isDark
-            ? [NSColor colorWithSRGBRed:1.00 green:0.68 blue:0.12 alpha:1.0]
-            : [NSColor colorWithSRGBRed:0.85 green:0.47 blue:0.00 alpha:1.0];
-    }
-
     NSImage *img = [NSImage imageWithSize:NSMakeSize(22.0, 18.0)
                                   flipped:YES
                            drawingHandler:^BOOL(NSRect dstRect) {
         (void)dstRect;
+        // Resolve menu bar appearance dynamically inside drawingHandler (zero KVO):
+        // - Normal states use template=YES so AppKit handles Light/Dark/Liquid Glass tinting natively.
+        // - Semantic states (charging/low/misaligned) use currentDrawingAppearance so AppKit
+        //   automatically redraws on real appearance changes without mutating btn.image.
+        const BOOL isDark = useSemantic ? isAppearanceDark(NSAppearance.currentDrawingAppearance) : NO;
+
+        NSColor *fgColor = nil;
+        if (useSemantic) {
+            fgColor = isDark ? [NSColor whiteColor] : [NSColor blackColor];
+        } else if (isDisconnected) {
+            fgColor = [[NSColor blackColor] colorWithAlphaComponent:0.45];
+        } else {
+            fgColor = [NSColor blackColor];
+        }
+
+        NSColor *accentColor = fgColor;
+        if (isCharging) {
+            accentColor = isDark
+                ? [NSColor colorWithSRGBRed:0.20 green:0.84 blue:0.39 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.12 green:0.65 blue:0.27 alpha:1.0];
+        } else if (isLowBatt) {
+            accentColor = isDark
+                ? [NSColor colorWithSRGBRed:1.00 green:0.31 blue:0.27 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.86 green:0.15 blue:0.15 alpha:1.0];
+        } else if (isMisaligned) {
+            accentColor = isDark
+                ? [NSColor colorWithSRGBRed:1.00 green:0.68 blue:0.12 alpha:1.0]
+                : [NSColor colorWithSRGBRed:0.85 green:0.47 blue:0.00 alpha:1.0];
+        }
+
         if (showPercent) {
             // Top band (y: 1.5..6.5): crisp minimal horizontal stylus silhouette (~17 pt wide)
             [fgColor setStroke];
@@ -1595,6 +1600,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     ShengPenHidBridge    *_hidBridge;
     dispatch_queue_t      _hidQueue;
     atomic_bool           _hidEverDelivered;
+    atomic_bool           _hidFocusPressed;
     atomic_uint_least64_t _lastPenAirMouseNs;
     dispatch_source_t     _inertiaTimer;
     dispatch_source_t     _btnGlideTimer;
@@ -1605,6 +1611,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     uint32_t              _lastKernelR2Count;
     BOOL                  _hasKernelR2Baseline;
     uint64_t              _lastPenKeyDownMs;
+    BOOL                  _cgFocusHeld;
     BOOL                  _penTipDown;
     BOOL                  _pendingSyntheticUp;
     CGPoint               _pendingSyntheticUpPt;
@@ -1619,6 +1626,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     if (self) {
         _correlatorLock = OS_UNFAIR_LOCK_INIT;
         atomic_init(&_hidEverDelivered, false);
+        atomic_init(&_hidFocusPressed, false);
         atomic_init(&_lastPenAirMouseNs, 0ull);
         _enableFocusAirMouse = enableAirMouse;
         if (profile) {
@@ -1684,7 +1692,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     uint8_t cancelTimers = 0u, stopGlide = 0u, stopHold = 0u;
     sheng_pen_key_engine_reset_all(&_keyEngine, &cancelTimers, &stopGlide, &stopHold);
     (void)cancelTimers;
-    if (stopGlide || _btnGlide.active || _btnGlide.phaseOpen) {
+    if (stopGlide || _btnGlide.active || _btnGlide.phaseOpen || _btnGlide.momentumPhaseOpen) {
         [self cancelButtonGlide];
     }
     if (stopHold) {
@@ -1797,8 +1805,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     sheng_pen_key_correlator_init(&_correlator);
     os_unfair_lock_unlock(&_correlatorLock);
     atomic_store(&_hidEverDelivered, false);
+    atomic_store(&_hidFocusPressed, false);
     atomic_store(&_lastPenAirMouseNs, 0ull);
     _lastPenKeyDownMs = 0ull;
+    _cgFocusHeld = NO;
     _penTipDown = NO;
     sheng_pen_scroll_engine_init(&_scrollEngine);
     [self cancelAllKeyTimersAndResetEngine:YES];
@@ -1885,8 +1895,10 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     sheng_pen_key_correlator_init(&_correlator);
     os_unfair_lock_unlock(&_correlatorLock);
     atomic_store(&_hidEverDelivered, false);
+    atomic_store(&_hidFocusPressed, false);
     atomic_store(&_lastPenAirMouseNs, 0ull);
     _lastPenKeyDownMs = 0ull;
+    _cgFocusHeld = NO;
     _penTipDown = NO;
     _consumedHoldRightDown = NO;
     _consumedHoldOtherDown = NO;
@@ -1927,7 +1939,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         [self postSyntheticScrollDx:0
                                  dy:0
                         scrollPhase:out->prevClosePhase
-                      momentumPhase:SHENG_MOMENTUM_NONE];
+                      momentumPhase:out->prevCloseMomentumPhase];
     }
     if (out->stopTimer) {
         [self stopButtonGlideTimer];
@@ -1936,7 +1948,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         [self postSyntheticScrollDx:0
                                  dy:out->scrollDy
                         scrollPhase:out->scrollPhase
-                      momentumPhase:SHENG_MOMENTUM_NONE];
+                      momentumPhase:out->momentumPhase];
     }
     if (out->startTimer) {
         [self startButtonGlideTimer];
@@ -2008,13 +2020,16 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 }
 
 - (void)recordPenAirMouseMotion {
-    atomic_store(&_lastPenAirMouseNs, monotonicNowNs());
+    atomic_store_explicit(&_lastPenAirMouseNs, monotonicNowNs(), memory_order_release);
 }
 
 - (void)handleHidUsage:(uint32_t)usage pressed:(BOOL)pressed {
     ShengPenKeySlot slot = sheng_pen_key_slot_from_hid_usage(usage);
     if (slot == SHENG_PEN_KEY_NONE) return;
-    atomic_store(&_hidEverDelivered, true);
+    atomic_store_explicit(&_hidEverDelivered, true, memory_order_release);
+    if (slot == SHENG_PEN_KEY_FOCUS) {
+        atomic_store_explicit(&_hidFocusPressed, pressed ? true : false, memory_order_release);
+    }
     uint64_t nowMs = monotonicNowMs();
 
     os_unfair_lock_lock(&_correlatorLock);
@@ -2044,12 +2059,14 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
     os_unfair_lock_lock(&_correlatorLock);
     sheng_pen_key_correlator_init(&_correlator);
     os_unfair_lock_unlock(&_correlatorLock);
-    atomic_store(&_lastPenAirMouseNs, 0ull);
+    atomic_store_explicit(&_hidFocusPressed, false, memory_order_release);
+    atomic_store_explicit(&_lastPenAirMouseNs, 0ull, memory_order_release);
 
     __weak ShengPenEventEngine *weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
         ShengPenEventEngine *strongSelf = weakSelf;
         if (!strongSelf) return;
+        strongSelf->_cgFocusHeld = NO;
         [strongSelf cancelAllKeyTimersAndResetEngine:YES];
     });
 }
@@ -2057,15 +2074,6 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 - (BOOL)isHoldScrollKeyHeld {
     if (sheng_pen_key_engine_is_hold_scroll_active(&_keyEngine)) return YES;
     return NO;
-}
-
-- (BOOL)isFocusKeyCurrentlyHeld {
-    if (_keyEngine.slots[SHENG_PEN_KEY_FOCUS].active) return YES;
-    os_unfair_lock_lock(&_correlatorLock);
-    BOOL hidHeld = (_correlator.hidPressed[SHENG_PEN_KEY_FOCUS] != 0u ||
-                    _correlator.cgInterceptedActive[SHENG_PEN_KEY_FOCUS] != 0u);
-    os_unfair_lock_unlock(&_correlatorLock);
-    return hidHeld;
 }
 
 - (CGPoint)currentCursorPoint {
@@ -2464,6 +2472,9 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         &_correlator, slot, isKeyDown ? 1 : 0, isAutoRepeat ? 1 : 0, nowMs);
     os_unfair_lock_unlock(&_correlatorLock);
     if (matched) {
+        if (slot == SHENG_PEN_KEY_FOCUS) {
+            _cgFocusHeld = isKeyDown;
+        }
         if (isKeyDown && !isAutoRepeat) {
             _lastPenKeyDownMs = nowMs;
         } else if (!isKeyDown && !atomic_load(&_hidEverDelivered)) {
@@ -2498,6 +2509,9 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
                     &_correlator, slot, 1, 0, nowMs);
                 os_unfair_lock_unlock(&_correlatorLock);
                 if (matched) {
+                    if (slot == SHENG_PEN_KEY_FOCUS) {
+                        _cgFocusHeld = YES;
+                    }
                     _lastPenKeyDownMs = nowMs;
                     return YES;
                 }
@@ -2522,6 +2536,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         sheng_pen_btn_glide_init(&_btnGlide);
         _consumedHoldRightDown = NO;
         _consumedHoldOtherDown = NO;
+        _cgFocusHeld = NO;
         _penTipDown = NO;
         if (!atomic_load(&_hidEverDelivered)) {
             [self refreshKernelR2BaselineNow];
@@ -2539,14 +2554,12 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 
     uint64_t nowMs = monotonicNowMs();
 
-    // Proximity leave cancels active PENDING/SCROLLING touch states, pending key timers,
-    // and active button glide with balanced kCGScrollPhaseEnded while preserving inertia.
+    // Proximity leave cancels active PENDING/SCROLLING touch states cleanly while
+    // preserving natural inertia AND active side-button scroll glides (v2.2.0 parity).
     if (type == kCGEventTabletProximity) {
         int64_t enterProx = CGEventGetIntegerValueField(event, kCGTabletProximityEventEnterProximity);
         if (enterProx == 0) {
             _penTipDown = NO;
-            [self cancelAllKeyTimersAndResetEngine:NO];
-            [self cancelButtonGlide];
             ShengPenScrollOutput proxOut;
             sheng_pen_scroll_on_proximity_leave(&_scrollEngine, nowMs, &proxOut);
             [self applyScrollOutput:&proxOut];
@@ -2641,20 +2654,31 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         return event;
     }
 
-    // 2. Focus Air-Mouse Default-OFF Filter on non-tablet MouseMoved
+    // 2. Focus Air-Mouse Default-OFF Filter on non-tablet MouseMoved (lock-free fast path)
     if (type == kCGEventMouseMoved && !_enableFocusAirMouse) {
-        int64_t subtype = CGEventGetIntegerValueField(event, kCGMouseEventSubtype);
-        BOOL isTabletPoint = (subtype == kCGEventMouseSubtypeTabletPoint ||
-                              subtype == kCGEventMouseSubtypeTabletProximity);
-        BOOL focusHeld = [self isFocusKeyCurrentlyHeld];
-        uint64_t lastAirNs = atomic_load(&_lastPenAirMouseNs);
-        if (sheng_pen_should_suppress_air_mouse(0,
-                                                isTabletPoint ? 1 : 0,
-                                                _penTipDown ? 1 : 0,
-                                                focusHeld ? 1 : 0,
-                                                monotonicNowNs(),
-                                                lastAirNs)) {
-            return NULL;
+        BOOL focusHeld = (_keyEngine.slots[SHENG_PEN_KEY_FOCUS].active != 0u ||
+                          _cgFocusHeld ||
+                          atomic_load_explicit(&_hidFocusPressed, memory_order_acquire));
+        uint64_t lastAirNs = atomic_load_explicit(&_lastPenAirMouseNs, memory_order_acquire);
+        if (focusHeld || lastAirNs != 0ull) {
+            int64_t subtype = CGEventGetIntegerValueField(event, kCGMouseEventSubtype);
+            BOOL isTabletPoint = (subtype == kCGEventMouseSubtypeTabletPoint ||
+                                  subtype == kCGEventMouseSubtypeTabletProximity);
+            uint64_t nowNs = (lastAirNs != 0ull) ? monotonicNowNs() : 0ull;
+            if (lastAirNs != 0ull && nowNs > lastAirNs &&
+                (nowNs - lastAirNs) > SHENG_PEN_AIR_MOUSE_SUPPRESS_NS) {
+                uint_least64_t expected = lastAirNs;
+                atomic_compare_exchange_strong(&_lastPenAirMouseNs, &expected, 0ull);
+                lastAirNs = 0ull;
+            }
+            if (sheng_pen_should_suppress_air_mouse(0,
+                                                    isTabletPoint ? 1 : 0,
+                                                    _penTipDown ? 1 : 0,
+                                                    focusHeld ? 1 : 0,
+                                                    nowNs,
+                                                    lastAirNs)) {
+                return NULL;
+            }
         }
     }
 
@@ -2712,6 +2736,23 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
         }
         if (isDragged && _scrollEngine.state == SHENG_SCROLL_STATE_IDLE) {
             return event;
+        }
+        // Guard B2-2 self-heal: do not let stray non-stylus MouseMoved abort an active
+        // stylus drag scroll while the physical left button is still pressed.
+        if (!isDragged && !holdScroll && !_scrollEngine.holdHoverMode &&
+            (_scrollEngine.state == SHENG_SCROLL_STATE_PENDING ||
+             _scrollEngine.state == SHENG_SCROLL_STATE_SCROLLING)) {
+            int64_t subtype = CGEventGetIntegerValueField(event, kCGMouseEventSubtype);
+            BOOL isStylusMove = (subtype == kCGEventMouseSubtypeTabletPoint ||
+                                 subtype == kCGEventMouseSubtypeTabletProximity);
+            BOOL leftBtnDown = CGEventSourceButtonState(kCGEventSourceStateCombinedSessionState, kCGMouseButtonLeft) ? YES : NO;
+            if (sheng_pen_scroll_should_ignore_stray_move(&_scrollEngine,
+                                                          0,
+                                                          0,
+                                                          isStylusMove ? 1 : 0,
+                                                          leftBtnDown ? 1 : 0)) {
+                return event;
+            }
         }
         CGPoint pt = CGEventGetLocation(event);
         ShengPenScrollOutput out;
@@ -3204,7 +3245,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.scrollSpeedSlider.continuous = YES;
     [v addSubview:self.scrollSpeedSlider];
 
-    self.scrollSpeedValueLabel = [NSTextField labelWithString:@"1.0×"];
+    self.scrollSpeedValueLabel = [NSTextField labelWithString:@"1.2×"];
     self.scrollSpeedValueLabel.frame = NSMakeRect(422, 120, 64, 20);
     self.scrollSpeedValueLabel.alignment = NSTextAlignmentRight;
     self.scrollSpeedValueLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium];
@@ -3341,7 +3382,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [v addSubview:self.writeKernelBtn];
 
     self.kernelSysctlStatusLabel = [NSTextField wrappingLabelWithString:
-        @"仅白名单校验 4 个 kern.unixnu_pen_* 参数（lift_drop 0..90，tap_slop 0..300，pmax 1024..16383）。后台模式切换仅尝试免密 sudo -n，绝不打断工作流弹窗。"];
+        @"仅白名单校验 4 个 kern.unixnu_pen_* 参数（lift_drop 0..90，tap_slop 0..200，pmax 1024..16383）。后台模式切换仅尝试免密 sudo -n，绝不打断工作流弹窗。"];
     self.kernelSysctlStatusLabel.frame = NSMakeRect(6, 234, sz.width - 12, 84);
     self.kernelSysctlStatusLabel.font = [NSFont systemFontOfSize:11.5];
     self.kernelSysctlStatusLabel.textColor = [NSColor secondaryLabelColor];
@@ -4149,8 +4190,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 // Native macOS Menu Bar App Delegate
 // ============================================================================
 
-static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
-
 @interface ShengPenMenuBarController : NSObject <NSApplicationDelegate, NSMenuDelegate, ShengPenBlePairDelegate, ShengPenSettingsDelegate, ShengPenEventEngineDelegate>
 @property (nonatomic, strong) NSStatusItem *statusItem;
 @property (nonatomic, strong) NSMenu *menu;
@@ -4185,6 +4224,7 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
 
 @implementation ShengPenMenuBarController {
     dispatch_queue_t        _sysctlQueue;
+    dispatch_queue_t        _pollQueue;
     ShengPenSysctlCoalescer _sysctlCoalescer;
     os_unfair_lock          _sysctlCoalescerLock;
     NSInteger               _sysctlWriteInFlight;
@@ -4192,12 +4232,11 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     uint64_t                _profileStoreRevision;
     uint64_t                _menuBuiltRevision;
     BOOL                    _menuIsOpen;
-    BOOL                    _observingButtonAppearance;
+    BOOL                    _terminating;
     BOOL                    _hasIconCache;
     ShengPenUiStatus        _cachedIconStatus;
     int32_t                 _cachedIconBatt;
     BOOL                    _cachedIconShowPct;
-    BOOL                    _cachedIconDark;
     NSMutableArray<NSMenuItem *> *_dynamicProfileMenuItems;
 }
 
@@ -4228,36 +4267,6 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     [NSApp setMainMenu:mainMenu];
 }
 
-- (void)removeAppearanceObserverIfNeeded {
-    if (_observingButtonAppearance && self.statusItem.button) {
-        [self.statusItem.button removeObserver:self
-                                    forKeyPath:@"effectiveAppearance"
-                                       context:kStatusButtonAppearanceKvoCtx];
-        _observingButtonAppearance = NO;
-    }
-}
-
-- (void)dealloc {
-    [self removeAppearanceObserverIfNeeded];
-}
-
-- (void)observeValueForKeyPath:(NSString *)keyPath
-                      ofObject:(id)object
-                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
-                       context:(void *)context {
-    if (context == kStatusButtonAppearanceKvoCtx) {
-        __weak ShengPenMenuBarController *weakSelf = self;
-        dispatch_async(dispatch_get_main_queue(), ^{
-            ShengPenMenuBarController *strongSelf = weakSelf;
-            if (!strongSelf) return;
-            strongSelf->_hasIconCache = NO;
-            [strongSelf updateStatusBarIconForView:&strongSelf->_lastView];
-        });
-        return;
-    }
-    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
-}
-
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
     [[NSUserDefaults standardUserDefaults] registerDefaults:@{
@@ -4269,15 +4278,25 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     _sysctlQueue = dispatch_queue_create("com.unixnu.sheng-pen-dock.sysctl",
                                          dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
                                                                                  QOS_CLASS_USER_INITIATED, 0));
+    _pollQueue = dispatch_queue_create("com.unixnu.sheng-pen-dock.poll",
+                                       dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL,
+                                                                               QOS_CLASS_UTILITY, 0));
     _sysctlCoalescerLock = OS_UNFAIR_LOCK_INIT;
     sheng_pen_sysctl_coalescer_init(&_sysctlCoalescer);
     _profileStoreRevision = 1ull;
     _menuBuiltRevision = 0ull;
     _menuIsOpen = NO;
+    _terminating = NO;
     _dynamicProfileMenuItems = [NSMutableArray array];
 
     loadProfileStoreFromDefaults(&_profileStore);
     sheng_pen_dock_sm_init(&_sm);
+
+    ShengPenDockViewState initView;
+    memset(&initView, 0, sizeof(initView));
+    initView.status = SHENG_PEN_UI_DISCONNECTED;
+    initView.bestBattery = -1;
+    self.lastView = initView;
 
     self.ble = [[ShengPenBleManager alloc] initWithVerbose:NO];
     self.ble.delegate = self;
@@ -4315,7 +4334,7 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
 
 - (void)applicationWillTerminate:(NSNotification *)notification {
     (void)notification;
-    [self removeAppearanceObserverIfNeeded];
+    _terminating = YES;
     [self.pollTimer invalidate];
     self.pollTimer = nil;
     [self.hudController dismissImmediately];
@@ -4326,9 +4345,12 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
 
 - (void)handleSystemWake:(NSNotification *)note {
     (void)note;
+    __weak ShengPenMenuBarController *weakSelf = self;
     dispatch_async(dispatch_get_main_queue(), ^{
-        [self.eventEngine syncRunningState];
-        [self refreshNow];
+        ShengPenMenuBarController *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf->_terminating) return;
+        [strongSelf.eventEngine syncRunningState];
+        [strongSelf refreshNow];
     });
 }
 
@@ -4337,13 +4359,11 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     if (!btn || !v) return;
 
     BOOL showPct = [[NSUserDefaults standardUserDefaults] boolForKey:kPrefShowBatteryPercent];
-    BOOL isDark  = isAppearanceDark(btn.effectiveAppearance);
 
     if (_hasIconCache &&
         _cachedIconStatus == v->status &&
         _cachedIconBatt == v->bestBattery &&
-        _cachedIconShowPct == showPct &&
-        _cachedIconDark == isDark) {
+        _cachedIconShowPct == showPct) {
         return;
     }
 
@@ -4351,13 +4371,8 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     _cachedIconStatus  = v->status;
     _cachedIconBatt    = v->bestBattery;
     _cachedIconShowPct = showPct;
-    _cachedIconDark    = isDark;
 
-    // Strictly identical 26pt slot & empty title whether battery digits are ON or OFF
-    btn.title = @"";
-    btn.imagePosition = NSImageOnly;
-    btn.imageScaling = NSImageScaleNone;
-    btn.image = makeSchemeDStatusIcon(v->status, v->bestBattery, showPct, isDark);
+    btn.image = makeSchemeDStatusIcon(v->status, v->bestBattery, showPct);
 }
 
 - (void)syncSettingsWindowUi {
@@ -4422,20 +4437,12 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     // Scheme D: Fixed-width 26 pt status bar item (22x18 pt @2x Retina vector image)
     self.statusItem = [[NSStatusBar systemStatusBar] statusItemWithLength:kStatusItemFixedLength];
     if (self.statusItem.button) {
+        // Set static button layout properties once; never mutate them on periodic polls
         self.statusItem.button.title = @"";
         self.statusItem.button.imagePosition = NSImageOnly;
         self.statusItem.button.imageScaling = NSImageScaleNone;
         self.statusItem.button.toolTip = @"小米焦点触控笔（M80p）";
-        [self.statusItem.button addObserver:self
-                                 forKeyPath:@"effectiveAppearance"
-                                    options:NSKeyValueObservingOptionNew
-                                    context:kStatusButtonAppearanceKvoCtx];
-        _observingButtonAppearance = YES;
-        ShengPenDockViewState initView;
-        memset(&initView, 0, sizeof(initView));
-        initView.status = SHENG_PEN_UI_DISCONNECTED;
-        initView.bestBattery = -1;
-        [self updateStatusBarIconForView:&initView];
+        [self updateStatusBarIconForView:&_lastView];
     }
 
     self.menu = [[NSMenu alloc] initWithTitle:@"ShengPenDock"];
@@ -4565,14 +4572,10 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     [[NSRunLoop mainRunLoop] addTimer:self.pollTimer forMode:NSRunLoopCommonModes];
 }
 
-- (void)refreshNow {
-    if (self.inRefresh) {
-        self.refreshPending = YES;
-        return;
-    }
-    self.inRefresh = YES;
+- (void)applyCapturedSnapshot:(ShengPenDockSnapshot)snap {
     @autoreleasepool {
-        ShengPenDockSnapshot snap = captureSnapshot(self.ble.isPoweredOn, self.ble.pairingActive);
+        snap.btPoweredOn = self.ble.isPoweredOn ? 1u : 0u;
+        snap.pairingInProgress = self.ble.pairingActive ? 1u : 0u;
         if (snap.bleConnected && self.ble.pairingActive) {
             [self.ble notifyHidAttached];
             snap.pairingInProgress = 0u;
@@ -4611,13 +4614,36 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
         [self reschedulePollTimerIfNeeded:view.pollIntervalMs];
     }
     self.inRefresh = NO;
-    if (self.refreshPending) {
+    if (self.refreshPending && !_terminating) {
         self.refreshPending = NO;
         __weak ShengPenMenuBarController *weakSelf = self;
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf refreshNow];
         });
     }
+}
+
+- (void)refreshNow {
+    if (_terminating) return;
+    if (self.inRefresh) {
+        self.refreshPending = YES;
+        return;
+    }
+    self.inRefresh = YES;
+    BOOL btOn = self.ble.isPoweredOn;
+    BOOL pairing = self.ble.pairingActive;
+    __weak ShengPenMenuBarController *weakSelf = self;
+    dispatch_async(_pollQueue, ^{
+        ShengPenDockSnapshot snap;
+        @autoreleasepool {
+            snap = captureSnapshot(btOn, pairing);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ShengPenMenuBarController *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf->_terminating) return;
+            [strongSelf applyCapturedSnapshot:snap];
+        });
+    });
 }
 
 - (void)dispatchNotificationsForMask:(uint32_t)mask view:(const ShengPenDockViewState *)view {
@@ -4915,6 +4941,7 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     NSUserDefaults *ud = [NSUserDefaults standardUserDefaults];
     [ud setBool:![ud boolForKey:kPrefShowBatteryPercent] forKey:kPrefShowBatteryPercent];
     _hasIconCache = NO;
+    [self updateStatusBarIconForView:&_lastView];
     [self syncSettingsWindowUi];
     [self refreshNow];
 }
@@ -4970,6 +4997,7 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
 - (void)settingsDidToggleShowPercent:(BOOL)enabled {
     [[NSUserDefaults standardUserDefaults] setBool:enabled forKey:kPrefShowBatteryPercent];
     _hasIconCache = NO;
+    [self updateStatusBarIconForView:&_lastView];
     [self refreshNow];
     [self syncSettingsWindowUi];
 }
@@ -5011,17 +5039,15 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     [self activateProfileById:profileId showHud:YES];
 }
 
-- (void)copyDiagnosticsReport:(id)sender {
-    (void)sender;
-    [self refreshNow];
-    const ShengPenDockSnapshot *s = &_lastSnap;
-    const ShengPenDockViewState *v = &_lastView;
+- (void)writeDiagnosticsReportToPasteboardFromSnapshot:(const ShengPenDockSnapshot *)s
+                                                  view:(const ShengPenDockViewState *)v {
+    if (!s || !v) return;
     const ShengPenProfile *active = sheng_pen_store_active_profile(&_profileStore);
     NSString *msb = nil, *lsb = nil;
     formatDockMacPair(s, &msb, &lsb);
 
     NSMutableString *rep = [NSMutableString string];
-    [rep appendString:@"=== ShengPenDock v3.0.0 Diagnostic Report ===\n"];
+    [rep appendString:@"=== ShengPenDock v3.0.1 Diagnostic Report ===\n"];
     [rep appendFormat:@"Status: %d | DockPresent: %u | BestBattery: %d%% (src=%d) | Power: %u mW\n",
      (int)v->status, v->dockPresent, v->bestBattery, (int)v->batterySource, v->powerMw];
     [rep appendFormat:@"Bluetooth: poweredOn=%u pairing=%u autoPairFails=%u exhausted=%u\n",
@@ -5061,6 +5087,33 @@ static void *kStatusButtonAppearanceKvoCtx = &kStatusButtonAppearanceKvoCtx;
     NSPasteboard *pb = [NSPasteboard generalPasteboard];
     [pb clearContents];
     [pb setString:rep forType:NSPasteboardTypeString];
+}
+
+- (void)copyDiagnosticsReport:(id)sender {
+    (void)sender;
+    if (_terminating) return;
+    BOOL btOn = self.ble.isPoweredOn;
+    BOOL pairing = self.ble.pairingActive;
+    __weak ShengPenMenuBarController *weakSelf = self;
+    dispatch_async(_pollQueue, ^{
+        ShengPenDockSnapshot snap;
+        @autoreleasepool {
+            snap = captureSnapshot(btOn, pairing);
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            ShengPenMenuBarController *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf->_terminating) return;
+            if (!strongSelf.inRefresh) {
+                strongSelf.inRefresh = YES;
+                [strongSelf applyCapturedSnapshot:snap];
+                [strongSelf writeDiagnosticsReportToPasteboardFromSnapshot:&strongSelf->_lastSnap
+                                                                      view:&strongSelf->_lastView];
+            } else {
+                [strongSelf writeDiagnosticsReportToPasteboardFromSnapshot:&snap
+                                                                      view:&strongSelf->_lastView];
+            }
+        });
+    });
 }
 
 - (void)quitApp:(id)sender {
