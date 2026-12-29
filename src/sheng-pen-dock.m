@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
-// Clean-room native macOS Menu Bar app & CLI companion (v1.0.0) for Xiaomi
+// Clean-room native macOS Menu Bar app & CLI companion for Xiaomi
 // Focus Pen 1st-Gen (M80p, VID 0x0022 PID 0x4D80) on Xiaomi Pad 6S Pro
 // (UniXNU-sheng macOS 27.3).
 //
@@ -38,7 +38,7 @@
 #import <unistd.h>
 
 #import "ShengPenDockCore.h"
-#import "ShengPenSettingsCore.h"
+#import "ShengPenAppLanguage.h"
 
 static const uint32_t kPenVidXiaomi = 0x0022u;
 static const uint32_t kPenPidM80p   = 0x4d80u;
@@ -114,6 +114,10 @@ static NSString *utf8StringOrEmpty(const char *s) {
     if (!s || !s[0]) return @"";
     NSString *str = [NSString stringWithUTF8String:s];
     return str ?: @"";
+}
+
+static NSString *profileDisplayName(const ShengPenProfile *profile) {
+    return utf8StringOrEmpty(sheng_pen_display_name(profile, gLanguage));
 }
 
 static NSDictionary *serializeProfileToDict(const ShengPenProfile *p) {
@@ -346,6 +350,10 @@ static void loadProfileStoreFromDefaults(ShengPenProfileStore *store) {
             sheng_pen_copy_str(v2.bypassBundles, sizeof(v2.bypassBundles), bundles.UTF8String);
         }
         sheng_pen_store_migrate_from_v2(store, &v2);
+        ShengPenProfile *migrated = sheng_pen_store_active_profile_mut(store);
+        if (migrated && !migrated->builtin) {
+            sheng_pen_copy_str(migrated->name, sizeof(migrated->name), SPText(SPMigrated).UTF8String);
+        }
         saveProfileStoreToDefaults(store);
         return;
     }
@@ -3006,6 +3014,8 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 - (void)settingsDidRequestActivateProfileId:(NSString *)profileId;
 - (void)settingsDidRequestWriteKernelFeel:(const ShengPenKernelFeelConfig *)feel
                                  forLabel:(NSString *)label;
+- (void)settingsDidReadKernelFeel:(const ShengPenKernelFeelConfig *)feel;
+- (void)settingsDidChooseLanguage:(ShengPenLanguage)language;
 - (void)settingsDidToggleShowPercent:(BOOL)enabled;
 - (void)settingsDidToggleAutoStart:(BOOL)enabled;
 - (void)settingsDidRequestRecheckPermissions;
@@ -3013,23 +3023,23 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy, CGEventType type, CGEv
 
 static NSArray<NSString *> *actionDisplayTitles(void) {
     return @[
-        @"无",
-        @"切换情景模式（循环）",
-        @"切换到指定情景模式",
-        @"平滑向下滚动",
-        @"平滑向上滚动",
-        @"撤销（⌘Z）",
-        @"重做（⇧⌘Z）",
-        @"区域截屏（⇧⌘4）",
-        @"全屏截屏（⇧⌘3）",
-        @"下一页（PageDown）",
-        @"上一页（PageUp）",
-        @"鼠标右键",
-        @"复制（⌘C）",
-        @"粘贴（⌘V）",
-        @"空格 / 播放暂停",
-        @"Esc 退出",
-        @"按住触发笔触滚动"
+        SPText(SPActionNone),
+        SPText(SPActionNext),
+        SPText(SPActionTarget),
+        SPText(SPActionDown),
+        SPText(SPActionUp),
+        SPText(SPActionUndo),
+        SPText(SPActionRedo),
+        SPText(SPActionArea),
+        SPText(SPActionScreen),
+        SPText(SPActionPageDown),
+        SPText(SPActionPageUp),
+        SPText(SPActionRight),
+        SPText(SPActionCopy),
+        SPText(SPActionPaste),
+        SPText(SPActionSpace),
+        SPText(SPActionEscape),
+        SPText(SPActionHold)
     ];
 }
 
@@ -3094,6 +3104,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 @property (nonatomic, strong) NSTextField *kernelSysctlStatusLabel;
 
 // Bottom Global Strip
+@property (nonatomic, strong) NSPopUpButton *languagePopup;
 @property (nonatomic, strong) NSButton *showPercentCheck;
 @property (nonatomic, strong) NSButton *autoStartCheck;
 @property (nonatomic, strong) NSTextField *permStatusLabel;
@@ -3101,6 +3112,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 @property (nonatomic, strong) NSButton *openInputMonBtn;
 @property (nonatomic, strong) NSButton *recheckPermBtn;
 
+- (void)refreshLanguage;
 - (void)showWindowWithStore:(const ShengPenProfileStore *)store
               storeRevision:(uint64_t)storeRevision;
 - (void)syncFromStore:(const ShengPenProfileStore *)store
@@ -3114,6 +3126,9 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 @end
 
 @implementation ShengPenSettingsWindowController {
+    NSMapTable<NSTextField *, NSNumber *> *_labels;
+    NSButton            *_resetBypassBtn;
+    NSTextField         *_buttonHint;
     ShengPenProfileStore _store;
     NSString            *_selectedProfileId;
     uint64_t             _lastSyncedStoreRev;
@@ -3129,14 +3144,21 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     if (self) {
         sheng_pen_store_init_default(&_store);
         _selectedProfileId = @SHENG_PEN_PROFILE_ID_TABLET;
+        _labels = [NSMapTable weakToStrongObjectsMapTable];
         [self buildWindow];
+        [self refreshLanguage];
     }
     return self;
 }
 
+- (NSTextField *)labelForKey:(ShengPenString)key {
+    NSTextField *label = [NSTextField labelWithString:@""];
+    [_labels setObject:@(key) forKey:label];
+    return label;
+}
+
 - (NSPopUpButton *)makeActionPopupWithFrame:(NSRect)frame tag:(NSInteger)tag {
     NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:frame pullsDown:NO];
-    [popup addItemsWithTitles:actionDisplayTitles()];
     popup.controlSize = NSControlSizeSmall;
     popup.font = [NSFont systemFontOfSize:12.0];
     popup.tag = tag;
@@ -3159,26 +3181,26 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 - (NSView *)buildTabKeysViewWithSize:(NSSize)sz {
     ShengFlippedView *v = [[ShengFlippedView alloc] initWithFrame:NSMakeRect(0, 0, sz.width, sz.height)];
 
-    NSTextField *hdrKey = [NSTextField labelWithString:@"物理按键"];
+    NSTextField *hdrKey = [self labelForKey:SPButton];
     hdrKey.frame = NSMakeRect(6, 6, 108, 18);
     hdrKey.font = [NSFont boldSystemFontOfSize:12.0];
     hdrKey.textColor = [NSColor secondaryLabelColor];
     [v addSubview:hdrKey];
 
-    NSTextField *hdrShort = [NSTextField labelWithString:@"短按动作"];
+    NSTextField *hdrShort = [self labelForKey:SPShortPress];
     hdrShort.frame = NSMakeRect(120, 6, 178, 18);
     hdrShort.font = [NSFont boldSystemFontOfSize:12.0];
     hdrShort.textColor = [NSColor secondaryLabelColor];
     [v addSubview:hdrShort];
 
-    NSTextField *hdrLong = [NSTextField labelWithString:@"长按动作"];
+    NSTextField *hdrLong = [self labelForKey:SPLongPress];
     hdrLong.frame = NSMakeRect(306, 6, 180, 18);
     hdrLong.font = [NSFont boldSystemFontOfSize:12.0];
     hdrLong.textColor = [NSColor secondaryLabelColor];
     [v addSubview:hdrLong];
 
     // Row 1: Lower (0x4E)
-    NSTextField *l1 = [NSTextField labelWithString:@"下侧键 (0x4E)"];
+    NSTextField *l1 = [self labelForKey:SPLower];
     l1.frame = NSMakeRect(6, 36, 110, 20);
     l1.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
     [v addSubview:l1];
@@ -3192,7 +3214,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [v addSubview:self.lowerLongTargetPopup];
 
     // Row 2: Upper (0x4B)
-    NSTextField *l2 = [NSTextField labelWithString:@"上侧键 (0x4B)"];
+    NSTextField *l2 = [self labelForKey:SPUpper];
     l2.frame = NSMakeRect(6, 94, 110, 20);
     l2.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
     [v addSubview:l2];
@@ -3206,7 +3228,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [v addSubview:self.upperLongTargetPopup];
 
     // Row 3: Focus (0x6E)
-    NSTextField *l3 = [NSTextField labelWithString:@"顶部焦点键 (0x6E)"];
+    NSTextField *l3 = [self labelForKey:SPFocus];
     l3.frame = NSMakeRect(6, 152, 110, 20);
     l3.font = [NSFont systemFontOfSize:12.5 weight:NSFontWeightMedium];
     [v addSubview:l3];
@@ -3223,7 +3245,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     sep.boxType = NSBoxSeparator;
     [v addSubview:sep];
 
-    NSTextField *lpLbl = [NSTextField labelWithString:@"长按判定时长："];
+    NSTextField *lpLbl = [self labelForKey:SPHoldTime];
     lpLbl.frame = NSMakeRect(6, 226, 102, 20);
     [v addSubview:lpLbl];
 
@@ -3242,12 +3264,11 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.longPressValueLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium];
     [v addSubview:self.longPressValueLabel];
 
-    NSTextField *hint = [NSTextField wrappingLabelWithString:
-        @"触发说明：连续滚动/按住滚动且「长按动作」为「无」时，按下 0 ms 立即响应；离散动作（如切换情景模式/截屏/撤销）按「长按判定时长」区分短按与长按，长按设为「无」时长按不触发任何动作。\n所有映射均通过 80 ms HID 硬件关联隔离，绝不劫持小米磁吸键盘的 PageUp / PageDown。"];
-    hint.frame = NSMakeRect(6, 258, sz.width - 12, 68);
-    hint.font = [NSFont systemFontOfSize:11.5];
-    hint.textColor = [NSColor secondaryLabelColor];
-    [v addSubview:hint];
+    _buttonHint = [NSTextField wrappingLabelWithString:@""];
+    _buttonHint.frame = NSMakeRect(6, 254, sz.width - 12, 82);
+    _buttonHint.font = [NSFont systemFontOfSize:11.5];
+    _buttonHint.textColor = [NSColor secondaryLabelColor];
+    [v addSubview:_buttonHint];
 
     return v;
 }
@@ -3255,40 +3276,40 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 - (NSView *)buildTabScrollViewWithSize:(NSSize)sz {
     ShengFlippedView *v = [[ShengFlippedView alloc] initWithFrame:NSMakeRect(0, 0, sz.width, sz.height)];
 
-    self.modeOffRadio = [NSButton radioButtonWithTitle:@"关闭滚动拦截（原生笔尖压感与拖拽透传）"
+    self.modeOffRadio = [NSButton radioButtonWithTitle:@""
                                                 target:self
                                                 action:@selector(scrollModeRadioChanged:)];
     self.modeOffRadio.tag = (NSInteger)SHENG_PEN_SCROLL_OFF;
     self.modeOffRadio.frame = NSMakeRect(6, 8, sz.width - 12, 20);
     [v addSubview:self.modeOffRadio];
 
-    self.modeHoldRadio = [NSButton radioButtonWithTitle:@"按住指定侧键全局丝滑滚动（零误触）"
+    self.modeHoldRadio = [NSButton radioButtonWithTitle:@""
                                                  target:self
                                                  action:@selector(scrollModeRadioChanged:)];
     self.modeHoldRadio.tag = (NSInteger)SHENG_PEN_SCROLL_HOLD_BUTTON;
     self.modeHoldRadio.frame = NSMakeRect(6, 32, sz.width - 12, 20);
     [v addSubview:self.modeHoldRadio];
 
-    self.modeSmartRadio = [NSButton radioButtonWithTitle:@"智能触控笔拖拽滚动（类平板：自动放行控件与绘图软件）"
+    self.modeSmartRadio = [NSButton radioButtonWithTitle:@""
                                                   target:self
                                                   action:@selector(scrollModeRadioChanged:)];
     self.modeSmartRadio.tag = (NSInteger)SHENG_PEN_SCROLL_TOUCH_DRAG;
     self.modeSmartRadio.frame = NSMakeRect(6, 56, sz.width - 12, 20);
     [v addSubview:self.modeSmartRadio];
 
-    self.naturalScrollCheck = [NSButton checkboxWithTitle:@"自然滚动方向（手指 / 平板）"
+    self.naturalScrollCheck = [NSButton checkboxWithTitle:@""
                                                    target:self
                                                    action:@selector(scrollOptionChanged:)];
     self.naturalScrollCheck.frame = NSMakeRect(6, 88, 224, 20);
     [v addSubview:self.naturalScrollCheck];
 
-    self.momentumCheck = [NSButton checkboxWithTitle:@"抬笔惯性滑动（Momentum）"
+    self.momentumCheck = [NSButton checkboxWithTitle:@""
                                               target:self
                                               action:@selector(scrollOptionChanged:)];
     self.momentumCheck.frame = NSMakeRect(244, 88, 220, 20);
     [v addSubview:self.momentumCheck];
 
-    NSTextField *spdLbl = [NSTextField labelWithString:@"滚动速度："];
+    NSTextField *spdLbl = [self labelForKey:SPSpeed];
     spdLbl.frame = NSMakeRect(6, 120, 96, 20);
     [v addSubview:spdLbl];
 
@@ -3307,7 +3328,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.scrollSpeedValueLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium];
     [v addSubview:self.scrollSpeedValueLabel];
 
-    NSTextField *thLbl = [NSTextField labelWithString:@"轻点判定阈值："];
+    NSTextField *thLbl = [self labelForKey:SPThreshold];
     thLbl.frame = NSMakeRect(6, 150, 96, 20);
     [v addSubview:thLbl];
 
@@ -3326,19 +3347,19 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.thresholdValueLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium];
     [v addSubview:self.thresholdValueLabel];
 
-    NSTextField *bypassLbl = [NSTextField labelWithString:@"创作 / 绘图软件自动放行列表（Bundle ID，逗号分隔）："];
+    NSTextField *bypassLbl = [self labelForKey:SPBypass];
     bypassLbl.frame = NSMakeRect(6, 186, 360, 18);
     bypassLbl.font = [NSFont systemFontOfSize:12.0];
     bypassLbl.textColor = [NSColor secondaryLabelColor];
     [v addSubview:bypassLbl];
 
-    NSButton *resetBypassBtn = [NSButton buttonWithTitle:@"恢复默认列表"
+    _resetBypassBtn = [NSButton buttonWithTitle:@""
                                                   target:self
                                                   action:@selector(resetBypassList:)];
-    resetBypassBtn.frame = NSMakeRect(388, 182, 98, 24);
-    resetBypassBtn.bezelStyle = NSBezelStyleRounded;
-    resetBypassBtn.controlSize = NSControlSizeSmall;
-    [v addSubview:resetBypassBtn];
+    _resetBypassBtn.frame = NSMakeRect(388, 182, 98, 24);
+    _resetBypassBtn.bezelStyle = NSBezelStyleRounded;
+    _resetBypassBtn.controlSize = NSControlSizeSmall;
+    [v addSubview:_resetBypassBtn];
 
     self.bypassBundlesField = [[NSTextField alloc] initWithFrame:NSMakeRect(6, 210, sz.width - 12, 96)];
     self.bypassBundlesField.font = [NSFont monospacedSystemFontOfSize:11.0 weight:NSFontWeightRegular];
@@ -3353,7 +3374,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 - (NSView *)buildTabKernelViewWithSize:(NSSize)sz {
     ShengFlippedView *v = [[ShengFlippedView alloc] initWithFrame:NSMakeRect(0, 0, sz.width, sz.height)];
 
-    self.kernelSyncCheck = [NSButton checkboxWithTitle:@"切入此情景模式时自动同步内核手感参数（~15 ms 免密热切）"
+    self.kernelSyncCheck = [NSButton checkboxWithTitle:@""
                                                 target:self
                                                 action:@selector(kernelSyncCheckChanged:)];
     self.kernelSyncCheck.frame = NSMakeRect(6, 8, sz.width - 12, 22);
@@ -3364,13 +3385,13 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     sep.boxType = NSBoxSeparator;
     [v addSubview:sep];
 
-    self.hoverMoveCheck = [NSButton checkboxWithTitle:@"未触屏悬停时移动指针（hover_move = 0 / 1，绘图模式推荐开启）"
+    self.hoverMoveCheck = [NSButton checkboxWithTitle:@""
                                                target:self
                                                action:@selector(kernelHoverMoveChanged:)];
     self.hoverMoveCheck.frame = NSMakeRect(6, 48, sz.width - 12, 20);
     [v addSubview:self.hoverMoveCheck];
 
-    NSTextField *liftLbl = [NSTextField labelWithString:@"快抬笔电容阈值："];
+    NSTextField *liftLbl = [self labelForKey:SPLiftDrop];
     liftLbl.frame = NSMakeRect(6, 82, 110, 20);
     [v addSubview:liftLbl];
 
@@ -3389,7 +3410,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.liftDropValueLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium];
     [v addSubview:self.liftDropValueLabel];
 
-    NSTextField *slopLbl = [NSTextField labelWithString:@"单点防抖容差："];
+    NSTextField *slopLbl = [self labelForKey:SPTapSlop];
     slopLbl.frame = NSMakeRect(6, 116, 110, 20);
     [v addSubview:slopLbl];
 
@@ -3408,37 +3429,31 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.tapSlopValueLabel.font = [NSFont monospacedDigitSystemFontOfSize:12.0 weight:NSFontWeightMedium];
     [v addSubview:self.tapSlopValueLabel];
 
-    NSTextField *pmaxLbl = [NSTextField labelWithString:@"压感满程 (pmax)："];
+    NSTextField *pmaxLbl = [self labelForKey:SPPressure];
     pmaxLbl.frame = NSMakeRect(6, 152, 114, 20);
     [v addSubview:pmaxLbl];
 
     self.pmaxPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(120, 148, 220, 26) pullsDown:NO];
-    [self.pmaxPopup addItemsWithTitles:@[
-        @"轻柔（3000）",
-        @"标准（4095）",
-        @"硬朗（6000）",
-        @"高量程（8191）"
-    ]];
+
     self.pmaxPopup.target = self;
     self.pmaxPopup.action = @selector(kernelPmaxChanged:);
     [v addSubview:self.pmaxPopup];
 
-    self.readKernelBtn = [NSButton buttonWithTitle:@"读取当前内核"
+    self.readKernelBtn = [NSButton buttonWithTitle:@""
                                             target:self
                                             action:@selector(readCurrentKernelAction:)];
     self.readKernelBtn.frame = NSMakeRect(6, 194, 120, 28);
     self.readKernelBtn.bezelStyle = NSBezelStyleRounded;
     [v addSubview:self.readKernelBtn];
 
-    self.writeKernelBtn = [NSButton buttonWithTitle:@"立即写入当前内核"
+    self.writeKernelBtn = [NSButton buttonWithTitle:@""
                                              target:self
                                              action:@selector(writeCurrentKernelAction:)];
     self.writeKernelBtn.frame = NSMakeRect(136, 194, 136, 28);
     self.writeKernelBtn.bezelStyle = NSBezelStyleRounded;
     [v addSubview:self.writeKernelBtn];
 
-    self.kernelSysctlStatusLabel = [NSTextField wrappingLabelWithString:
-        @"仅白名单校验 4 个 kern.unixnu_pen_* 参数（lift_drop 0..90，tap_slop 0..200，pmax 1024..16383）。后台模式切换仅尝试免密 sudo -n，绝不打断工作流弹窗。"];
+    self.kernelSysctlStatusLabel = [NSTextField wrappingLabelWithString:@""];
     self.kernelSysctlStatusLabel.frame = NSMakeRect(6, 234, sz.width - 12, 84);
     self.kernelSysctlStatusLabel.font = [NSFont systemFontOfSize:11.5];
     self.kernelSysctlStatusLabel.textColor = [NSColor secondaryLabelColor];
@@ -3458,7 +3473,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
                                                          NSWindowStyleMaskMiniaturizable)
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    self.window.title = @"ShengPenDock 偏好设置 — 情景模式";
     self.window.releasedWhenClosed = NO;
     self.window.delegate = self;
 
@@ -3466,7 +3480,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.window.contentView = root;
 
     // --- Left Sidebar (190 pt wide, y: 12..434) ---
-    NSTextField *sideTitle = [NSTextField labelWithString:@"情景模式 (Profiles)"];
+    NSTextField *sideTitle = [self labelForKey:SPProfiles];
     sideTitle.frame = NSMakeRect(16, 12, 180, 18);
     sideTitle.font = [NSFont boldSystemFontOfSize:12.0];
     sideTitle.textColor = [NSColor secondaryLabelColor];
@@ -3494,20 +3508,17 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.addProfileBtn = [NSButton buttonWithTitle:@"+" target:self action:@selector(addProfileAction:)];
     self.addProfileBtn.frame = NSMakeRect(16, 400, 34, 26);
     self.addProfileBtn.bezelStyle = NSBezelStyleRounded;
-    self.addProfileBtn.toolTip = @"基于当前选中情景新增自定义情景模式（最多 12 个）";
     [root addSubview:self.addProfileBtn];
 
     self.deleteProfileBtn = [NSButton buttonWithTitle:@"−" target:self action:@selector(deleteProfileAction:)];
     self.deleteProfileBtn.frame = NSMakeRect(54, 400, 34, 26);
     self.deleteProfileBtn.bezelStyle = NSBezelStyleRounded;
-    self.deleteProfileBtn.toolTip = @"删除选中的自定义情景模式（内置模式不可删除）";
     [root addSubview:self.deleteProfileBtn];
 
-    self.resetBuiltinBtn = [NSButton buttonWithTitle:@"恢复默认" target:self action:@selector(resetBuiltinAction:)];
+    self.resetBuiltinBtn = [NSButton buttonWithTitle:@"" target:self action:@selector(resetBuiltinAction:)];
     self.resetBuiltinBtn.frame = NSMakeRect(108, 400, 96, 26);
     self.resetBuiltinBtn.bezelStyle = NSBezelStyleRounded;
     self.resetBuiltinBtn.controlSize = NSControlSizeSmall;
-    self.resetBuiltinBtn.toolTip = @"将选中的内置情景恢复为出厂默认配置";
     [root addSubview:self.resetBuiltinBtn];
 
     // Vertical Divider
@@ -3524,13 +3535,13 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.profileNameField.delegate = self;
     [root addSubview:self.profileNameField];
 
-    self.builtinBadgeLabel = [NSTextField labelWithString:@"内置情景"];
+    self.builtinBadgeLabel = [self labelForKey:SPBuiltin];
     self.builtinBadgeLabel.frame = NSMakeRect(rx + 218, 18, 66, 18);
     self.builtinBadgeLabel.font = [NSFont systemFontOfSize:11.0 weight:NSFontWeightMedium];
     self.builtinBadgeLabel.textColor = [NSColor secondaryLabelColor];
     [root addSubview:self.builtinBadgeLabel];
 
-    self.activateProfileBtn = [NSButton buttonWithTitle:@"立即启用此情景模式"
+    self.activateProfileBtn = [NSButton buttonWithTitle:@""
                                                  target:self
                                                  action:@selector(activateSelectedProfileAction:)];
     self.activateProfileBtn.frame = NSMakeRect(rx + rw - 160, 12, 160, 28);
@@ -3539,9 +3550,6 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 
     self.tabSegment = [[NSSegmentedControl alloc] initWithFrame:NSMakeRect(rx, 50, rw, 26)];
     self.tabSegment.segmentCount = 3;
-    [self.tabSegment setLabel:@"按键动作 (3×2)" forSegment:0];
-    [self.tabSegment setLabel:@"滚动与触控" forSegment:1];
-    [self.tabSegment setLabel:@"内核手感调参" forSegment:2];
     [self.tabSegment setWidth:164.0 forSegment:0];
     [self.tabSegment setWidth:164.0 forSegment:1];
     [self.tabSegment setWidth:164.0 forSegment:2];
@@ -3575,41 +3583,52 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     hSep.boxType = NSBoxSeparator;
     [root addSubview:hSep];
 
-    self.showPercentCheck = [NSButton checkboxWithTitle:@"菜单栏显示电量数字 (22pt 零占地)"
+    self.showPercentCheck = [NSButton checkboxWithTitle:@""
                                                  target:self
                                                  action:@selector(globalToggleChanged:)];
     self.showPercentCheck.frame = NSMakeRect(16, 448, 250, 20);
     [root addSubview:self.showPercentCheck];
 
-    self.autoStartCheck = [NSButton checkboxWithTitle:@"开机自动启动"
+    self.autoStartCheck = [NSButton checkboxWithTitle:@""
                                                target:self
                                                action:@selector(globalToggleChanged:)];
     self.autoStartCheck.frame = NSMakeRect(284, 448, 160, 20);
     [root addSubview:self.autoStartCheck];
 
-    self.permStatusLabel = [NSTextField labelWithString:@"正在检测辅助功能与输入监控状态…"];
-    self.permStatusLabel.frame = NSMakeRect(16, 484, 390, 20);
+    NSTextField *languageLabel = [self labelForKey:SPLanguage];
+    languageLabel.frame = NSMakeRect(474, 448, 94, 20);
+    languageLabel.alignment = NSTextAlignmentRight;
+    [root addSubview:languageLabel];
+
+    self.languagePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(576, 443, 148, 26) pullsDown:NO];
+    [self.languagePopup addItemsWithTitles:@[@"English", @"简体中文"]];
+    self.languagePopup.target = self;
+    self.languagePopup.action = @selector(languageChanged:);
+    [root addSubview:self.languagePopup];
+
+    self.permStatusLabel = [NSTextField labelWithString:SPText(SPChecking)];
+    self.permStatusLabel.frame = NSMakeRect(16, 484, 364, 22);
     self.permStatusLabel.font = [NSFont systemFontOfSize:12.0 weight:NSFontWeightMedium];
     self.permStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     [root addSubview:self.permStatusLabel];
 
-    self.openAxBtn = [NSButton buttonWithTitle:@"辅助功能设置"
+    self.openAxBtn = [NSButton buttonWithTitle:@""
                                         target:self
                                         action:@selector(openAccessibilitySettings:)];
-    self.openAxBtn.frame = NSMakeRect(414, 480, 108, 26);
+    self.openAxBtn.frame = NSMakeRect(384, 480, 110, 26);
     self.openAxBtn.bezelStyle = NSBezelStyleRounded;
     self.openAxBtn.controlSize = NSControlSizeSmall;
     [root addSubview:self.openAxBtn];
 
-    self.openInputMonBtn = [NSButton buttonWithTitle:@"输入监控设置"
+    self.openInputMonBtn = [NSButton buttonWithTitle:@""
                                               target:self
                                               action:@selector(openInputMonitoringSettings:)];
-    self.openInputMonBtn.frame = NSMakeRect(528, 480, 108, 26);
+    self.openInputMonBtn.frame = NSMakeRect(498, 480, 138, 26);
     self.openInputMonBtn.bezelStyle = NSBezelStyleRounded;
     self.openInputMonBtn.controlSize = NSControlSizeSmall;
     [root addSubview:self.openInputMonBtn];
 
-    self.recheckPermBtn = [NSButton buttonWithTitle:@"重新检测"
+    self.recheckPermBtn = [NSButton buttonWithTitle:@""
                                              target:self
                                              action:@selector(recheckPermissionsAction:)];
     self.recheckPermBtn.frame = NSMakeRect(642, 480, 82, 26);
@@ -3618,6 +3637,94 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [root addSubview:self.recheckPermBtn];
 
     [self.window center];
+}
+
+- (void)languageChanged:(NSPopUpButton *)sender {
+    if (_syncingUi) return;
+    [self.delegate settingsDidChooseLanguage:sender.indexOfSelectedItem == 1
+        ? SPSimplifiedChinese : SPEnglish];
+}
+
+// Keep the window, editors, selected profile and tab alive. Only menu contents
+// and labels change, and no control action or store mutation is needed.
+- (void)refreshLanguage {
+    _syncingUi = YES;
+    self.window.title = SPText(SPWindowTitle);
+    for (NSTextField *label in _labels) {
+        ShengPenString key = (ShengPenString)[_labels objectForKey:label].unsignedIntegerValue;
+        label.stringValue = utf8StringOrEmpty(sheng_pen_text(key, gLanguage));
+    }
+    _buttonHint.stringValue = SPText(SPButtonHint);
+    self.kernelSysctlStatusLabel.stringValue = SPText(SPKernelHint);
+    [self.languagePopup selectItemAtIndex:gLanguage == SPSimplifiedChinese ? 1 : 0];
+    [self.languagePopup setAccessibilityLabel:SPText(SPLanguage)];
+    [self.tabSegment setLabel:SPText(SPKeysTab) forSegment:0];
+    [self.tabSegment setLabel:SPText(SPScrollTab) forSegment:1];
+    [self.tabSegment setLabel:SPText(SPKernelTab) forSegment:2];
+
+    self.modeOffRadio.title = SPText(SPScrollOff);
+    self.modeHoldRadio.title = SPText(SPScrollHold);
+    self.modeSmartRadio.title = SPText(SPScrollSmart);
+    self.naturalScrollCheck.title = SPText(SPNatural);
+    self.momentumCheck.title = SPText(SPMomentum);
+    _resetBypassBtn.title = SPText(SPResetList);
+    self.kernelSyncCheck.title = SPText(SPSyncCheck);
+    self.hoverMoveCheck.title = SPText(SPHover);
+    self.readKernelBtn.title = SPText(SPRead);
+    self.writeKernelBtn.title = SPText(SPWrite);
+    self.resetBuiltinBtn.title = SPText(SPReset);
+    self.showPercentCheck.title = SPText(SPShowPercent);
+    self.autoStartCheck.title = SPText(SPAutoStart);
+    self.openAxBtn.title = SPText(SPAccessibility);
+    self.openInputMonBtn.title = SPText(SPInputMonitoring);
+    self.recheckPermBtn.title = SPText(SPRecheck);
+    self.addProfileBtn.toolTip = SPText(SPAddHint);
+    self.deleteProfileBtn.toolTip = SPText(SPDeleteHint);
+    self.resetBuiltinBtn.toolTip = SPText(SPResetHint);
+    [self.addProfileBtn setAccessibilityLabel:SPText(SPAddProfile)];
+    [self.deleteProfileBtn setAccessibilityLabel:SPText(SPDeleteProfile)];
+    [self.profileNameField setAccessibilityLabel:SPText(SPProfileName)];
+    [self.profileTableView setAccessibilityLabel:SPText(SPProfiles)];
+    [self.longPressSlider setAccessibilityLabel:SPText(SPHoldTime)];
+    [self.scrollSpeedSlider setAccessibilityLabel:SPText(SPSpeed)];
+    [self.thresholdSlider setAccessibilityLabel:SPText(SPThreshold)];
+    [self.bypassBundlesField setAccessibilityLabel:SPText(SPBypass)];
+    [self.liftDropSlider setAccessibilityLabel:SPText(SPLiftDrop)];
+    [self.tapSlopSlider setAccessibilityLabel:SPText(SPTapSlop)];
+    [self.pmaxPopup setAccessibilityLabel:SPText(SPPressure)];
+
+    NSArray<NSString *> *buttons = @[SPText(SPLower), SPText(SPUpper), SPText(SPFocus)];
+    NSArray<NSString *> *titles = actionDisplayTitles();
+    for (NSPopUpButton *popup in @[self.lowerShortPopup, self.lowerLongPopup,
+                                   self.upperShortPopup, self.upperLongPopup,
+                                   self.focusShortPopup, self.focusLongPopup,
+                                   self.lowerShortTargetPopup, self.lowerLongTargetPopup,
+                                   self.upperShortTargetPopup, self.upperLongTargetPopup,
+                                   self.focusShortTargetPopup, self.focusLongTargetPopup]) {
+        BOOL isAction = popup.action == @selector(buttonActionChanged:);
+        if (isAction) {
+            [popup removeAllItems];
+            [popup addItemsWithTitles:titles];
+        }
+        NSString *button = buttons[(NSUInteger)(popup.tag / 10 - 1)];
+        NSString *press = popup.tag % 10 ? SPText(SPLongPress) : SPText(SPShortPress);
+        [popup setAccessibilityLabel:[NSString stringWithFormat:(isAction ? SPText(SPActionLabel) : SPText(SPTargetLabel)),
+                                       button, press]];
+    }
+    [self.pmaxPopup removeAllItems];
+    [self.pmaxPopup addItemsWithTitles:@[SPText(SPSoft), SPText(SPStandard), SPText(SPFirm), SPText(SPHigh)]];
+
+    NSScrollView *scroll = self.profileTableView.enclosingScrollView;
+    NSPoint origin = scroll.contentView.bounds.origin;
+    [self.profileTableView reloadData];
+    int idx = [self selectedProfileIndex];
+    if (idx >= 0) {
+        [self.profileTableView selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)idx] byExtendingSelection:NO];
+    }
+    [scroll.contentView scrollToPoint:origin];
+    [scroll reflectScrolledClipView:scroll.contentView];
+    _syncingUi = NO;
+    [self refreshDetailPaneForSelectedProfile];
 }
 
 - (int)selectedProfileIndex {
@@ -3642,9 +3749,11 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     NSInteger selectIdx = 0;
     for (uint32_t i = 0u; i < _store.count; ++i) {
         NSString *pid = utf8StringOrEmpty(_store.profiles[i].id);
-        NSString *title = [NSString stringWithFormat:@"→ %@", utf8StringOrEmpty(_store.profiles[i].name)];
-        [popup addItemWithTitle:title];
-        NSMenuItem *item = [popup lastItem];
+        NSString *title = [NSString stringWithFormat:@"→ %@", profileDisplayName(&_store.profiles[i])];
+        // NSPopUpButton discards duplicate titles. IDs remain distinct even
+        // when a custom name matches the localized title of a built-in.
+        NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:nil keyEquivalent:@""];
+        [popup.menu addItem:item];
         item.representedObject = pid;
         if (wanted && [wanted isEqualToString:pid]) {
             selectIdx = (NSInteger)i;
@@ -3670,15 +3779,15 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.resetBuiltinBtn.enabled  = isBuiltin;
 
     // Header
-    if (self.window.firstResponder != self.profileNameField.currentEditor) {
-        self.profileNameField.stringValue = utf8StringOrEmpty(p->name);
+    if (!self.profileNameField.currentEditor) {
+        self.profileNameField.stringValue = profileDisplayName(p);
     }
     self.profileNameField.editable = !isBuiltin;
     self.profileNameField.bezeled  = !isBuiltin;
     self.profileNameField.drawsBackground = !isBuiltin;
     self.builtinBadgeLabel.hidden  = !isBuiltin;
 
-    self.activateProfileBtn.title   = isActive ? @"✓ 当前已启用" : @"立即启用此情景模式";
+    self.activateProfileBtn.title   = isActive ? SPText(SPActive) : SPText(SPActivate);
     self.activateProfileBtn.enabled = !isActive;
 
     // Tab 1: 3x2 Actions
@@ -3722,7 +3831,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     self.scrollSpeedValueLabel.stringValue = [NSString stringWithFormat:@"%.1f×", p->scrollSpeed];
     self.thresholdSlider.doubleValue = p->dragThresholdPx;
     self.thresholdValueLabel.stringValue = [NSString stringWithFormat:@"%.0f pt", round(p->dragThresholdPx)];
-    if (self.window.firstResponder != self.bypassBundlesField.currentEditor) {
+    if (!self.bypassBundlesField.currentEditor) {
         self.bypassBundlesField.stringValue = utf8StringOrEmpty(p->bypassBundles);
     }
 
@@ -3732,7 +3841,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     if (!_isDraggingLiftDrop) {
         self.liftDropSlider.doubleValue = (double)p->kernelFeel.liftDrop;
         self.liftDropValueLabel.stringValue = (p->kernelFeel.liftDrop == 0)
-            ? @"关闭" : [NSString stringWithFormat:@"%d", p->kernelFeel.liftDrop];
+            ? SPText(SPOff) : [NSString stringWithFormat:@"%d", p->kernelFeel.liftDrop];
     }
     if (!_isDraggingTapSlop) {
         self.tapSlopSlider.doubleValue = (double)p->kernelFeel.tapSlop;
@@ -3825,29 +3934,27 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
         if (listenGranted) {
             if (engineRunning) {
                 self.permStatusLabel.stringValue = hidObserved
-                    ? @"✓ 辅助功能已授权 · ✓ 输入监控已授权（按键隔离运行中）"
-                    : @"✓ 辅助功能已授权 · ✓ 输入监控已授权（事件引擎运行中）";
+                    ? SPText(SPPermissionsHid)
+                    : SPText(SPPermissionsRunning);
             } else {
-                self.permStatusLabel.stringValue = @"✓ 辅助功能已授权 · ✓ 输入监控已授权（事件引擎零开销待机）";
+                self.permStatusLabel.stringValue = SPText(SPPermissionsIdle);
             }
             self.permStatusLabel.textColor = [NSColor systemGreenColor];
         } else {
             if (engineRunning) {
-                self.permStatusLabel.stringValue = @"✓ 辅助功能已授权 · 输入监控未授权（可选，授权后隔离更精准）";
+                self.permStatusLabel.stringValue = SPText(SPPermissionsOptional);
             } else {
-                self.permStatusLabel.stringValue = @"✓ 辅助功能已授权 · 输入监控未授权（事件引擎零开销待机）";
+                self.permStatusLabel.stringValue = SPText(SPPermissionsOptionalIdle);
             }
             self.permStatusLabel.textColor = [NSColor systemGreenColor];
         }
     } else {
         self.permStatusLabel.stringValue = listenGranted
-            ? @"⚠ 辅助功能未授权 · ✓ 输入监控已授权（需授权辅助功能以启用引擎）"
-            : @"⚠ 辅助功能未授权 · 输入监控未授权（请先授予辅助功能权限）";
+            ? SPText(SPPermissionsNeedAx)
+            : SPText(SPPermissionsNeedBoth);
         self.permStatusLabel.textColor = [NSColor systemOrangeColor];
     }
-    self.permStatusLabel.toolTip =
-        @"辅助功能：驱动情景按键映射与笔触滚动（绘图模式零鼠标事件拦截）。\n"
-        @"输入监控（可选）：仅被动监听 0022:4D80 键盘接口（Report 2），零延迟隔离磁吸键盘。";
+    self.permStatusLabel.toolTip = SPText(SPPermissionsHint);
 }
 
 // --- NSTableViewDataSource & NSTableViewDelegate ---
@@ -3876,8 +3983,8 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     }
 
     NSString *prefix = isActive ? @"● " : @"   ";
-    NSString *suffix = p->builtin ? @"（内置）" : @"";
-    cell.textField.stringValue = [NSString stringWithFormat:@"%@%@%@", prefix, utf8StringOrEmpty(p->name), suffix];
+    NSString *suffix = p->builtin ? SPText(SPBuiltinSuffix) : @"";
+    cell.textField.stringValue = [NSString stringWithFormat:@"%@%@%@", prefix, profileDisplayName(p), suffix];
     cell.textField.font = isActive
         ? [NSFont boldSystemFontOfSize:12.5]
         : [NSFont systemFontOfSize:12.5];
@@ -3914,9 +4021,14 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     // L-2: Commit any active text field edit into the current profile before switching selection
     [self.window makeFirstResponder:nil];
     char newId[SHENG_PEN_PROFILE_ID_CAP];
+    NSString *name = nil;
+    for (unsigned n = 1; n <= SHENG_PEN_MAX_PROFILES; ++n) {
+        name = [NSString stringWithFormat:SPText(SPCustom), n];
+        if (!sheng_pen_store_name_exists(&_store, name.UTF8String)) break;
+    }
     int newIdx = sheng_pen_store_add_custom(&_store,
                                             _selectedProfileId ? _selectedProfileId.UTF8String : NULL,
-                                            NULL,
+                                            name.UTF8String,
                                             newId,
                                             sizeof(newId));
     if (newIdx >= 0) {
@@ -4110,7 +4222,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     int32_t val = sheng_pen_clamp_i32((int32_t)llround(sender.doubleValue),
                                       SHENG_PEN_SYSCTL_LIFT_DROP_MIN,
                                       SHENG_PEN_SYSCTL_LIFT_DROP_MAX);
-    self.liftDropValueLabel.stringValue = (val == 0) ? @"关闭" : [NSString stringWithFormat:@"%d", val];
+    self.liftDropValueLabel.stringValue = (val == 0) ? SPText(SPOff) : [NSString stringWithFormat:@"%d", val];
     NSEvent *ev = [NSApp currentEvent];
     if (ev && (ev.type == NSEventTypeLeftMouseDragged || ev.type == NSEventTypeLeftMouseDown)) {
         _isDraggingLiftDrop = YES;
@@ -4157,7 +4269,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     ShengPenKernelFeelConfig cur;
     uint8_t mask = readCurrentKernelFeel(&cur);
     if (mask == 0u) {
-        self.kernelSysctlStatusLabel.stringValue = @"当前内核未暴露 kern.unixnu_pen_* 接口。";
+        [self.delegate settingsDidReadKernelFeel:NULL];
         return;
     }
     ShengPenKernelFeelConfig *dst = &_store.profiles[idx].kernelFeel;
@@ -4166,11 +4278,8 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     if (mask & SHENG_PEN_SYSCTL_MASK_TAP_SLOP)   dst->tapSlop   = cur.tapSlop;
     if (mask & SHENG_PEN_SYSCTL_MASK_PMAX)       dst->pmax      = cur.pmax;
     sheng_pen_kernel_feel_sanitize(dst);
-    NSString *readMsg = [NSString stringWithFormat:
-        @"✓ 已读取内核：hover=%d, lift_drop=%d, tap_slop=%d, pmax=%d",
-        dst->hoverMove, dst->liftDrop, dst->tapSlop, dst->pmax];
+    [self.delegate settingsDidReadKernelFeel:dst];
     [self commitStoreToDelegateProfileSwitched:NO];
-    self.kernelSysctlStatusLabel.stringValue = readMsg;
 }
 
 - (void)writeCurrentKernelAction:(id)sender {
@@ -4179,7 +4288,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     int idx = [self selectedProfileIndex];
     if (idx < 0) return;
     [self.delegate settingsDidRequestWriteKernelFeel:&_store.profiles[idx].kernelFeel
-                                            forLabel:utf8StringOrEmpty(_store.profiles[idx].name)];
+                                            forLabel:nil];
 }
 
 - (void)globalToggleChanged:(NSButton *)sender {
@@ -4287,7 +4396,8 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     ShengPenSysctlCoalescer _sysctlCoalescer;
     os_unfair_lock          _sysctlCoalescerLock;
     NSInteger               _sysctlWriteInFlight;
-    NSString               *_lastSysctlStatus;
+    // Format cached status on the main thread in the current language.
+    NSString * (^_sysctlStatusText)(void);
     uint64_t                _profileStoreRevision;
     uint64_t                _menuBuiltRevision;
     BOOL                    _menuIsOpen;
@@ -4303,7 +4413,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     NSMenu *mainMenu = [[NSMenu alloc] initWithTitle:@""];
     NSMenuItem *appItem = [[NSMenuItem alloc] initWithTitle:@"ShengPenDock" action:nil keyEquivalent:@""];
     NSMenu *appSub = [[NSMenu alloc] initWithTitle:@"ShengPenDock"];
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 ShengPenDock"
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:SPText(SPQuit)
                                                       action:@selector(quitApp:)
                                                keyEquivalent:@"q"];
     quitItem.target = self;
@@ -4311,15 +4421,15 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     appItem.submenu = appSub;
     [mainMenu addItem:appItem];
 
-    NSMenuItem *editItem = [[NSMenuItem alloc] initWithTitle:@"编辑" action:nil keyEquivalent:@""];
-    NSMenu *editSub = [[NSMenu alloc] initWithTitle:@"编辑"];
-    [editSub addItemWithTitle:@"撤销" action:@selector(undo:) keyEquivalent:@"z"];
-    [editSub addItemWithTitle:@"重做" action:@selector(redo:) keyEquivalent:@"Z"];
+    NSMenuItem *editItem = [[NSMenuItem alloc] initWithTitle:SPText(SPEdit) action:nil keyEquivalent:@""];
+    NSMenu *editSub = [[NSMenu alloc] initWithTitle:SPText(SPEdit)];
+    [editSub addItemWithTitle:SPText(SPUndo) action:@selector(undo:) keyEquivalent:@"z"];
+    [editSub addItemWithTitle:SPText(SPRedo) action:@selector(redo:) keyEquivalent:@"Z"];
     [editSub addItem:[NSMenuItem separatorItem]];
-    [editSub addItemWithTitle:@"剪切" action:@selector(cut:) keyEquivalent:@"x"];
-    [editSub addItemWithTitle:@"拷贝" action:@selector(copy:) keyEquivalent:@"c"];
-    [editSub addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];
-    [editSub addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
+    [editSub addItemWithTitle:SPText(SPCut) action:@selector(cut:) keyEquivalent:@"x"];
+    [editSub addItemWithTitle:SPText(SPCopy) action:@selector(copy:) keyEquivalent:@"c"];
+    [editSub addItemWithTitle:SPText(SPPaste) action:@selector(paste:) keyEquivalent:@"v"];
+    [editSub addItemWithTitle:SPText(SPSelectAll) action:@selector(selectAll:) keyEquivalent:@"a"];
     editItem.submenu = editSub;
     [mainMenu addItem:editItem];
 
@@ -4347,6 +4457,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     _terminating = NO;
     _dynamicProfileMenuItems = [NSMutableArray array];
 
+    gLanguage = SPReadLanguage([NSUserDefaults standardUserDefaults]);
     loadProfileStoreFromDefaults(&_profileStore);
     sheng_pen_dock_sm_init(&_sm);
 
@@ -4442,7 +4553,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
                              engineRunning:self.eventEngine.isRunning
                           hidInputObserved:self.eventEngine.hidInputObserved
                            sysctlWriteBusy:(_sysctlWriteInFlight > 0)
-                              sysctlStatus:_lastSysctlStatus];
+                              sysctlStatus:(_sysctlStatusText ? _sysctlStatusText() : nil)];
 }
 
 - (void)openPreferencesAction:(id)sender {
@@ -4476,7 +4587,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     for (uint32_t i = 0u; i < _profileStore.count; ++i) {
         const ShengPenProfile *p = &_profileStore.profiles[i];
         NSString *pid = utf8StringOrEmpty(p->id);
-        NSString *title = utf8StringOrEmpty(p->name);
+        NSString *title = profileDisplayName(p);
         NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title
                                                       action:@selector(selectProfileFromMenu:)
                                                keyEquivalent:@""];
@@ -4498,35 +4609,43 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
         self.statusItem.button.title = @"";
         self.statusItem.button.imagePosition = NSImageOnly;
         self.statusItem.button.imageScaling = NSImageScaleNone;
-        self.statusItem.button.toolTip = @"小米焦点触控笔（M80p）";
+        self.statusItem.button.toolTip = SPText(SPPen);
+        [self.statusItem.button setAccessibilityLabel:SPText(SPPen)];
         [self updateStatusBarIconForView:&_lastView];
     }
 
+    [self buildStatusMenu];
+}
+
+- (void)buildStatusMenu {
+    self.menu.delegate = nil;
+    [_dynamicProfileMenuItems removeAllObjects];
+    _menuBuiltRevision = 0;
     self.menu = [[NSMenu alloc] initWithTitle:@"ShengPenDock"];
     self.menu.delegate = self;
     self.menu.autoenablesItems = NO;
 
     // Header & status
-    NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:@"小米焦点触控笔（M80p）" action:nil keyEquivalent:@""];
+    NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:SPText(SPPen) action:nil keyEquivalent:@""];
     header.enabled = NO;
-    header.attributedTitle = [[NSAttributedString alloc] initWithString:@"小米焦点触控笔（M80p）"
+    header.attributedTitle = [[NSAttributedString alloc] initWithString:SPText(SPPen)
                                                              attributes:@{
         NSFontAttributeName: [NSFont boldSystemFontOfSize:13.0]
     }];
     [self.menu addItem:header];
 
-    self.statusLineItem = [[NSMenuItem alloc] initWithTitle:@"小米焦点触控笔：读取中…" action:nil keyEquivalent:@""];
+    self.statusLineItem = [[NSMenuItem alloc] initWithTitle:SPText(SPPenReading) action:nil keyEquivalent:@""];
     self.statusLineItem.enabled = NO;
     [self.menu addItem:self.statusLineItem];
 
-    self.batteryDetailItem = [[NSMenuItem alloc] initWithTitle:@"电量来源：读取中…" action:nil keyEquivalent:@""];
+    self.batteryDetailItem = [[NSMenuItem alloc] initWithTitle:SPText(SPBatteryReading) action:nil keyEquivalent:@""];
     self.batteryDetailItem.enabled = NO;
     [self.menu addItem:self.batteryDetailItem];
 
     [self.menu addItem:[NSMenuItem separatorItem]];
 
     // Active Profile Switcher Section
-    self.profilesHeaderItem = [[NSMenuItem alloc] initWithTitle:@"情景模式" action:nil keyEquivalent:@""];
+    self.profilesHeaderItem = [[NSMenuItem alloc] initWithTitle:SPText(SPProfiles) action:nil keyEquivalent:@""];
     self.profilesHeaderItem.enabled = NO;
     [self.menu addItem:self.profilesHeaderItem];
 
@@ -4535,19 +4654,19 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [self rebuildDynamicProfileMenuItemsIfNeeded];
 
     // Quick toggles
-    self.showPercentItem = [[NSMenuItem alloc] initWithTitle:@"菜单栏显示电量数字"
+    self.showPercentItem = [[NSMenuItem alloc] initWithTitle:SPText(SPMenuPercent)
                                                       action:@selector(toggleShowPercent:)
                                                keyEquivalent:@""];
     self.showPercentItem.target = self;
     [self.menu addItem:self.showPercentItem];
 
-    self.notifyToggleItem = [[NSMenuItem alloc] initWithTitle:@"磁吸与低电量提醒"
+    self.notifyToggleItem = [[NSMenuItem alloc] initWithTitle:SPText(SPNotify)
                                                        action:@selector(toggleNotifications:)
                                                 keyEquivalent:@""];
     self.notifyToggleItem.target = self;
     [self.menu addItem:self.notifyToggleItem];
 
-    self.autoStartItem = [[NSMenuItem alloc] initWithTitle:@"开机自动启动"
+    self.autoStartItem = [[NSMenuItem alloc] initWithTitle:SPText(SPAutoStart)
                                                     action:@selector(toggleAutoStart:)
                                              keyEquivalent:@""];
     self.autoStartItem.target = self;
@@ -4555,27 +4674,27 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 
     [self.menu addItem:[NSMenuItem separatorItem]];
 
-    self.pairNowItem = [[NSMenuItem alloc] initWithTitle:@"立即配对 / 重新连接"
+    self.pairNowItem = [[NSMenuItem alloc] initWithTitle:SPText(SPPair)
                                                   action:@selector(manualPairAction:)
                                            keyEquivalent:@""];
     self.pairNowItem.target = self;
     [self.menu addItem:self.pairNowItem];
 
-    NSMenuItem *prefsItem = [[NSMenuItem alloc] initWithTitle:@"偏好设置…"
+    NSMenuItem *prefsItem = [[NSMenuItem alloc] initWithTitle:SPText(SPSettings)
                                                        action:@selector(openPreferencesAction:)
                                                 keyEquivalent:@","];
     prefsItem.target = self;
     [self.menu addItem:prefsItem];
 
     // Diagnostics submenu
-    NSMenuItem *diagRoot = [[NSMenuItem alloc] initWithTitle:@"诊断信息" action:nil keyEquivalent:@""];
-    NSMenu *diagSub = [[NSMenu alloc] initWithTitle:@"诊断信息"];
+    NSMenuItem *diagRoot = [[NSMenuItem alloc] initWithTitle:SPText(SPDiagnostics) action:nil keyEquivalent:@""];
+    NSMenu *diagSub = [[NSMenu alloc] initWithTitle:SPText(SPDiagnostics)];
     diagSub.autoenablesItems = NO;
 
-    self.diagHallItem   = [[NSMenuItem alloc] initWithTitle:@"磁吸霍尔：--" action:nil keyEquivalent:@""];
-    self.diagChargeItem = [[NSMenuItem alloc] initWithTitle:@"无线充电：--" action:nil keyEquivalent:@""];
-    self.diagBleItem    = [[NSMenuItem alloc] initWithTitle:@"蓝牙 HID：--" action:nil keyEquivalent:@""];
-    self.diagKernelItem = [[NSMenuItem alloc] initWithTitle:@"内核驱动：--" action:nil keyEquivalent:@""];
+    self.diagHallItem   = [[NSMenuItem alloc] initWithTitle:SPText(SPHallPending) action:nil keyEquivalent:@""];
+    self.diagChargeItem = [[NSMenuItem alloc] initWithTitle:SPText(SPChargePending) action:nil keyEquivalent:@""];
+    self.diagBleItem    = [[NSMenuItem alloc] initWithTitle:SPText(SPBlePending) action:nil keyEquivalent:@""];
+    self.diagKernelItem = [[NSMenuItem alloc] initWithTitle:SPText(SPKernelPending) action:nil keyEquivalent:@""];
     self.diagHallItem.enabled = NO;
     self.diagChargeItem.enabled = NO;
     self.diagBleItem.enabled = NO;
@@ -4587,7 +4706,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [diagSub addItem:self.diagKernelItem];
     [diagSub addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *copyDiag = [[NSMenuItem alloc] initWithTitle:@"复制完整诊断报告"
+    NSMenuItem *copyDiag = [[NSMenuItem alloc] initWithTitle:SPText(SPCopyReport)
                                                       action:@selector(copyDiagnosticsReport:)
                                                keyEquivalent:@""];
     copyDiag.target = self;
@@ -4598,7 +4717,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 
     [self.menu addItem:[NSMenuItem separatorItem]];
 
-    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:@"退出 ShengPenDock"
+    NSMenuItem *quitItem = [[NSMenuItem alloc] initWithTitle:SPText(SPQuit)
                                                       action:@selector(quitApp:)
                                                keyEquivalent:@"q"];
     quitItem.target = self;
@@ -4701,24 +4820,24 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     if (mask == SHENG_PEN_NOTIFY_NONE) return;
     if (mask & SHENG_PEN_NOTIFY_CHARGING_STARTED) {
         NSString *body = (view->bestBattery >= 0)
-            ? [NSString stringWithFormat:@"小米焦点触控笔已吸附充电，当前电量 %d%%。", view->bestBattery]
-            : @"小米焦点触控笔已吸附至顶部磁吸槽并开始充电。";
-        postLocalNotificationIfEnabled(@"sheng.pen.charging", @"触控笔开始充电", body);
+            ? [NSString stringWithFormat:SPText(SPChargingPercent), view->bestBattery]
+            : SPText(SPChargingBody);
+        postLocalNotificationIfEnabled(@"sheng.pen.charging", SPText(SPChargingTitle), body);
     }
     if (mask & SHENG_PEN_NOTIFY_MISALIGNED) {
         postLocalNotificationIfEnabled(@"sheng.pen.misaligned",
-                                       @"触控笔磁吸未对正",
-                                       @"请将小米焦点触控笔平面居中贴合平板顶部磁吸槽。");
+                                       SPText(SPMisalignedTitle),
+                                       SPText(SPMisalignedBody));
     }
     if (mask & SHENG_PEN_NOTIFY_LOW_BATTERY) {
-        NSString *body = [NSString stringWithFormat:@"小米焦点触控笔电量仅剩 %d%%，请吸附至顶部磁吸槽充电。",
+        NSString *body = [NSString stringWithFormat:SPText(SPLowBody),
                           view->bestBattery];
-        postLocalNotificationIfEnabled(@"sheng.pen.lowbatt", @"触控笔电量偏低", body);
+        postLocalNotificationIfEnabled(@"sheng.pen.lowbatt", SPText(SPLowTitle), body);
     }
     if (mask & SHENG_PEN_NOTIFY_PAIRED_CONNECTED) {
         postLocalNotificationIfEnabled(@"sheng.pen.connected",
-                                       @"触控笔已连接",
-                                       @"小米焦点触控笔（M80p）蓝牙已连接，可直接使用压感与侧键。");
+                                       SPText(SPConnectedTitle),
+                                       SPText(SPConnectedBody));
     }
 }
 
@@ -4730,61 +4849,65 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     NSString *statusText = nil;
     switch (v->status) {
         case SHENG_PEN_UI_MISALIGNED:
-            statusText = @"⚠️ 磁吸未对正，请将笔平面居中贴合顶部磁吸槽";
+            statusText = SPText(SPMisaligned);
             break;
         case SHENG_PEN_UI_CHARGING: {
             NSString *pct = (v->bestBattery >= 0) ? [NSString stringWithFormat:@"%d%%", v->bestBattery] : @"--";
             if (s->voutMv > 0u || s->ioutMa > 0u) {
-                statusText = [NSString stringWithFormat:@"小米焦点触控笔：%@（磁吸充电中 · %.2fV / %umA）",
+                statusText = [NSString stringWithFormat:SPText(SPChargingPower),
                               pct, (double)s->voutMv / 1000.0, s->ioutMa];
             } else {
-                statusText = [NSString stringWithFormat:@"小米焦点触控笔：%@（磁吸充电中）", pct];
+                statusText = [NSString stringWithFormat:SPText(SPCharging), pct];
             }
             break;
         }
         case SHENG_PEN_UI_DOCKED_IDLE:
             statusText = (v->bestBattery >= 0)
-                ? [NSString stringWithFormat:@"小米焦点触控笔：%d%%（磁吸在槽待机）", v->bestBattery]
-                : @"小米焦点触控笔：磁吸在槽待机";
+                ? [NSString stringWithFormat:SPText(SPDockedPercent), v->bestBattery]
+                : SPText(SPDocked);
             break;
         case SHENG_PEN_UI_CONNECTED:
             statusText = (v->bestBattery >= 0)
-                ? [NSString stringWithFormat:@"小米焦点触控笔：%d%%（离槽）", v->bestBattery]
-                : @"小米焦点触控笔：已连接（离槽）";
+                ? [NSString stringWithFormat:SPText(SPUndockedPercent), v->bestBattery]
+                : SPText(SPUndocked);
             break;
         case SHENG_PEN_UI_PAIRING:
-            statusText = @"正在配对连接小米焦点触控笔…";
+            statusText = SPText(SPPairing);
             break;
         case SHENG_PEN_UI_DISCONNECTED:
         default:
-            statusText = @"小米焦点触控笔：未连接（吸附顶部磁吸槽可充电与配对）";
+            statusText = SPText(SPDisconnected);
             break;
     }
     self.statusLineItem.title = statusText;
+    if (![self.statusItem.button.toolTip isEqualToString:statusText]) {
+        self.statusItem.button.toolTip = statusText;
+        [self.statusItem.button setAccessibilityLabel:statusText];
+    }
 
-    NSString *srcName = @"暂不可用";
-    if (v->batterySource == SHENG_PEN_BATT_SRC_DOCK) srcName = @"磁吸底座";
-    else if (v->batterySource == SHENG_PEN_BATT_SRC_BLE) srcName = @"蓝牙 HID";
-    else if (v->batterySource == SHENG_PEN_BATT_SRC_CACHED) srcName = @"最近缓存";
+    NSString *srcName = SPText(SPUnavailable);
+    if (v->batterySource == SHENG_PEN_BATT_SRC_DOCK) srcName = SPText(SPDock);
+    else if (v->batterySource == SHENG_PEN_BATT_SRC_BLE) srcName = SPText(SPBluetooth);
+    else if (v->batterySource == SHENG_PEN_BATT_SRC_CACHED) srcName = SPText(SPCache);
 
     if (v->bestBattery >= 0 && v->status == SHENG_PEN_UI_CHARGING && v->powerMw > 0u) {
-        self.batteryDetailItem.title = [NSString stringWithFormat:@"电量来源：%@ %d%% · 充电功率 %u mW",
+        self.batteryDetailItem.title = [NSString stringWithFormat:SPText(SPBatteryPower),
                                         srcName, v->bestBattery, v->powerMw];
     } else if (v->bestBattery >= 0) {
-        self.batteryDetailItem.title = [NSString stringWithFormat:@"电量来源：%@ %d%%",
+        self.batteryDetailItem.title = [NSString stringWithFormat:SPText(SPBattery),
                                         srcName, v->bestBattery];
     } else {
-        self.batteryDetailItem.title = @"电量来源：暂不可用";
+        self.batteryDetailItem.title = SPText(SPBatteryUnknown);
     }
 
     if (s->pairingInProgress) {
-        self.pairNowItem.title = @"正在连接…";
+        self.pairNowItem.title = SPText(SPConnecting);
         self.pairNowItem.enabled = NO;
     } else if (!s->btPoweredOn) {
-        self.pairNowItem.title = @"立即配对 / 重新连接（请先开启蓝牙）";
+        self.pairNowItem.title = SPText(SPPairDisabled);
         self.pairNowItem.enabled = NO;
     } else {
-        self.pairNowItem.title = @"立即配对 / 重新连接";
+        self.pairNowItem.title = SPText(SPPair);
         self.pairNowItem.enabled = YES;
     }
 
@@ -4795,31 +4918,31 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
         ? NSControlStateValueOn : NSControlStateValueOff;
 
     if (s->dockFound) {
-        self.diagHallItem.title = [NSString stringWithFormat:@"磁吸霍尔：Hall3=%u / Hall4=%u / PlaceErr=%u (seq=%u)",
+        self.diagHallItem.title = [NSString stringWithFormat:SPText(SPHall),
                                    s->hall3, s->hall4, s->placeErr, s->sequence];
         NSString *socStr = (s->soc >= 0) ? [NSString stringWithFormat:@"%d%%", s->soc] : @"--";
-        self.diagChargeItem.title = [NSString stringWithFormat:@"无线充电：Vout=%umV / Iout=%umA / TxState=%u / Dock SOC=%@",
+        self.diagChargeItem.title = [NSString stringWithFormat:SPText(SPCharge),
                                      s->voutMv, s->ioutMa, s->txState, socStr];
     } else {
-        self.diagHallItem.title = @"磁吸霍尔：未发布 ShengPenState（需启用 touch-pen）";
-        self.diagChargeItem.title = @"无线充电：不可用";
+        self.diagHallItem.title = SPText(SPHallMissing);
+        self.diagChargeItem.title = SPText(SPChargeMissing);
     }
 
     NSString *msb = nil;
     formatDockMacPair(s, &msb, NULL);
     NSString *bleBattStr = (s->bleBattery >= 0) ? [NSString stringWithFormat:@"%d%%", s->bleBattery] : @"--";
-    self.diagBleItem.title = [NSString stringWithFormat:@"蓝牙 HID：%@ · MAC %@ · 0022:%04X 电量 %@",
-                              s->bleConnected ? @"已连接" : @"未连接",
-                              msb ?: @"未知",
+    self.diagBleItem.title = [NSString stringWithFormat:SPText(SPBle),
+                              s->bleConnected ? SPText(SPConnected) : SPText(SPNotConnected),
+                              msb ?: SPText(SPUnknown),
                               s->bleConnected ? s->blePid : kPenPidM80p,
                               bleBattStr];
 
     if (s->diag.present) {
-        self.diagKernelItem.title = [NSString stringWithFormat:@"内核驱动：mode=%u · svc=%u · ble=%u/%u · r5=%u / r2=%u / pmax=%u",
+        self.diagKernelItem.title = [NSString stringWithFormat:SPText(SPKernel),
                                      s->diag.mode, s->diag.svcActive, s->diag.bleSeen, s->diag.bleAttached,
                                      s->diag.r5Count, s->diag.r2Count, s->diag.pMax];
     } else {
-        self.diagKernelItem.title = @"内核驱动：未检测到 [pen] 诊断行";
+        self.diagKernelItem.title = SPText(SPNoKernel);
     }
 }
 
@@ -4829,7 +4952,7 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 
 - (void)syncKernelFeelAsync:(const ShengPenKernelFeelConfig *)targetFeel
      allowInteractivePrompt:(BOOL)allowPrompt
-                   hudTitle:(NSString *)hudTitle
+               hudProfileId:(NSString *)hudProfileId
                 statusLabel:(NSString *)statusLabel {
     if (!targetFeel) return;
 
@@ -4844,11 +4967,13 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     // M-1 (v2.2): Serialize sysctl writes and disable manual UI controls while write is in flight
     _sysctlWriteInFlight++;
     if (allowPrompt) {
-        _lastSysctlStatus = [NSString stringWithFormat:@"正在写入内核参数（%@）…", statusLabel ?: @"批量"];
+        _sysctlStatusText = ^NSString *{
+            return [NSString stringWithFormat:SPText(SPWriting), statusLabel ?: SPText(SPBatch)];
+        };
         [self syncSettingsWindowUi];
     }
 
-    NSString *hudCopy = [hudTitle copy];
+    NSString *hudId = [hudProfileId copy];
     __weak ShengPenMenuBarController *weakSelf = self;
     dispatch_async(_sysctlQueue, ^{
         ShengPenMenuBarController *workerSelf = weakSelf;
@@ -4888,18 +5013,19 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
 
             if (isLatest) {
                 if (allowPrompt) {
-                    if (wroteCount == 0u) {
-                        strongSelf->_lastSysctlStatus = @"✓ 内核参数已与当前情景一致（无需写入）";
-                    } else {
-                        strongSelf->_lastSysctlStatus = ok
-                            ? [NSString stringWithFormat:@"✓ 已实时同步 %u 项内核参数", wroteCount]
-                            : @"未应用更改（已取消管理员授权或内核拒绝）";
+                    strongSelf->_sysctlStatusText = ^NSString *{
+                        if (wroteCount == 0u) return SPText(SPNoChange);
+                        return ok ? [NSString stringWithFormat:SPText(SPSynced), wroteCount]
+                                  : SPText(SPRejected);
+                    };
+                } else if (hudId.length > 0) {
+                    // The language can change while the serial write is pending.
+                    const ShengPenProfile *active = sheng_pen_store_active_profile(&strongSelf->_profileStore);
+                    if (active && strcmp(active->id, hudId.UTF8String) == 0) {
+                        NSString *msg = [NSString stringWithFormat:SPText(SPSwitched), profileDisplayName(active)];
+                        if (!ok) msg = [NSString stringWithFormat:SPText(SPNeedsAccess), msg];
+                        [strongSelf.hudController showMessage:msg duration:ok ? 1.2 : 1.8];
                     }
-                } else if (hudCopy.length > 0) {
-                    NSString *msg = ok
-                        ? hudCopy
-                        : [NSString stringWithFormat:@"%@ · 内核参数需免密同步", hudCopy];
-                    [strongSelf.hudController showMessage:msg duration:ok ? 1.2 : 1.8];
                 }
             }
             [strongSelf syncSettingsWindowUi];
@@ -4920,22 +5046,19 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
     [self syncSettingsWindowUi];
     [self updateUiFromSnapshot:&_lastSnap view:&_lastView];
 
-    NSString *hudText = showHud
-        ? [NSString stringWithFormat:@"已切换至 %@", utf8StringOrEmpty(active->name)]
-        : nil;
-
     if (active->kernelFeel.syncEnabled) {
         [self syncKernelFeelAsync:&active->kernelFeel
            allowInteractivePrompt:NO
-                         hudTitle:hudText
-                      statusLabel:utf8StringOrEmpty(active->name)];
+                     hudProfileId:(showHud ? profileId : nil)
+                      statusLabel:nil];
     } else {
         // Cancel any superseded queued kernel-feel sync from an earlier profile
         os_unfair_lock_lock(&_sysctlCoalescerLock);
         _sysctlCoalescer.latestGen++;
         _sysctlCoalescer.hasTarget = 0u;
         os_unfair_lock_unlock(&_sysctlCoalescerLock);
-        if (hudText) {
+        if (showHud) {
+            NSString *hudText = [NSString stringWithFormat:SPText(SPSwitched), profileDisplayName(active)];
             [self.hudController showMessage:hudText duration:1.2];
         }
     }
@@ -5030,8 +5153,35 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
                                  forLabel:(NSString *)label {
     [self syncKernelFeelAsync:feel
        allowInteractivePrompt:YES
-                     hudTitle:nil
+                 hudProfileId:nil
                   statusLabel:label];
+}
+
+- (void)settingsDidReadKernelFeel:(const ShengPenKernelFeelConfig *)feel {
+    if (feel) {
+        ShengPenKernelFeelConfig values = *feel;
+        _sysctlStatusText = ^NSString *{
+            return [NSString stringWithFormat:SPText(SPKernelRead), values.hoverMove,
+                    values.liftDrop, values.tapSlop, values.pmax];
+        };
+    } else {
+        _sysctlStatusText = ^NSString *{ return SPText(SPKernelMissing); };
+    }
+    [self syncSettingsWindowUi];
+}
+
+- (void)settingsDidChooseLanguage:(ShengPenLanguage)language {
+    // Selecting the current language also pins an auto-detected choice.
+    NSString *tag = SPSaveLanguage([NSUserDefaults standardUserDefaults], language);
+    if (language == gLanguage) return;
+    gLanguage = language;
+    [self.settingsController refreshLanguage];
+    [self syncSettingsWindowUi];
+    [self installMinimalEditMainMenu];
+    [self buildStatusMenu];
+    [self updateUiFromSnapshot:&_lastSnap view:&_lastView];
+    [self.hudController dismissImmediately];
+    [[NSDistributedNotificationCenter defaultCenter] postNotificationName:kLanguageChanged object:tag];
 }
 
 - (void)settingsDidToggleShowPercent:(BOOL)enabled {
@@ -5072,47 +5222,45 @@ static NSArray<NSString *> *actionDisplayTitles(void) {
                                                   view:(const ShengPenDockViewState *)v {
     if (!s || !v) return;
     const ShengPenProfile *active = sheng_pen_store_active_profile(&_profileStore);
-    NSString *msb = nil, *lsb = nil;
-    formatDockMacPair(s, &msb, &lsb);
-
+    // Omit the unique device address and serial from the shareable report.
+    NSString *version = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
     NSMutableString *rep = [NSMutableString string];
-    [rep appendString:@"=== ShengPenDock v1.0.0 Diagnostic Report ===\n"];
-    [rep appendFormat:@"Status: %d | DockPresent: %u | BestBattery: %d%% (src=%d) | Power: %u mW\n",
+    [rep appendFormat:SPText(SPReportTitle), version ?: @"1.1.0"];
+    [rep appendFormat:SPText(SPReportStatus),
      (int)v->status, v->dockPresent, v->bestBattery, (int)v->batterySource, v->powerMw];
-    [rep appendFormat:@"Bluetooth: poweredOn=%u pairing=%u autoPairFails=%u exhausted=%u\n",
+    [rep appendFormat:SPText(SPReportBluetooth),
      s->btPoweredOn, s->pairingInProgress, _sm.consecutiveFailures, _sm.autoPairExhausted];
-    [rep appendFormat:@"Dock: found=%u seq=%u valid=0x%x hall3=%u hall4=%u soc=%d txState=%u placeErr=%u vout=%umV iout=%umA err=%u lastRes=%d\n",
+    [rep appendFormat:SPText(SPReportDock),
      s->dockFound, s->sequence, s->validMask, s->hall3, s->hall4, s->soc, s->txState, s->placeErr,
      s->voutMv, s->ioutMa, s->errors, s->lastResult];
-    [rep appendFormat:@"DockMAC: msb=%@ lsb=%@\n", msb ?: @"none", lsb ?: @"none"];
-    [rep appendFormat:@"BLE HID: connected=%u vid=0x%04x pid=0x%04x batt=%d transport=\"%s\" product=\"%s\" serial=\"%s\"\n",
-     s->bleConnected, s->bleVid, s->blePid, s->bleBattery, s->bleTransport, s->bleProduct, s->bleSerial];
+    [rep appendFormat:SPText(SPReportHid),
+     s->bleConnected, s->bleVid, s->blePid, s->bleBattery, s->bleTransport, s->bleProduct];
     if (active) {
-        [rep appendFormat:@"ActiveProfile: id=%s count=%u axTrusted=%d listenAccess=%d needsTap=%d needsMouseTap=%d running=%d hidObs=%d\n",
+        [rep appendFormat:SPText(SPReportProfile),
          active->id, _profileStore.count,
          AXIsProcessTrusted() ? 1 : 0, CGPreflightListenEventAccess() ? 1 : 0,
          self.eventEngine.needsTap ? 1 : 0,
          sheng_pen_profile_needs_mouse_tap(active),
          self.eventEngine.isRunning ? 1 : 0, self.eventEngine.hidInputObserved ? 1 : 0];
-        [rep appendFormat:@"ProfileConfig: longPressMs=%u scrollMode=%d natural=%u momentum=%u speed=%.1f thresh=%.0f keys=[(s=%d,l=%d),(s=%d,l=%d),(s=%d,l=%d)]\n",
+        [rep appendFormat:SPText(SPReportConfig),
          active->longPressMs, (int)active->scrollMode, active->naturalScroll, active->momentumEnabled,
          active->scrollSpeed, active->dragThresholdPx,
          (int)active->keys[SHENG_PEN_KEY_LOWER].shortAction, (int)active->keys[SHENG_PEN_KEY_LOWER].longAction,
          (int)active->keys[SHENG_PEN_KEY_UPPER].shortAction, (int)active->keys[SHENG_PEN_KEY_UPPER].longAction,
          (int)active->keys[SHENG_PEN_KEY_FOCUS].shortAction, (int)active->keys[SHENG_PEN_KEY_FOCUS].longAction];
-        [rep appendFormat:@"KernelFeelTarget: sync=%u hover=%d liftDrop=%d tapSlop=%d pmax=%d\n",
+        [rep appendFormat:SPText(SPReportFeel),
          active->kernelFeel.syncEnabled, active->kernelFeel.hoverMove,
          active->kernelFeel.liftDrop, active->kernelFeel.tapSlop, active->kernelFeel.pmax];
     }
     if (s->diag.present) {
-        [rep appendFormat:@"Kernel [pen]: mode=%u init=%u model=%u cmd=%d svc=%u ev=%u f1d=%u dec=%u rng=%u tip=%u palm=%u ble=%u/%u r5=%u r2=%u key=0x%x p=%u pmax=%u dt=%ums\n",
+        [rep appendFormat:SPText(SPReportKernel),
          s->diag.mode, s->diag.initMode, s->diag.model, s->diag.cmdRc,
          s->diag.svcActive, s->diag.svcEvents, s->diag.frames1d, s->diag.decoded,
          s->diag.inRange, s->diag.tip, s->diag.palmDrops,
          s->diag.bleSeen, s->diag.bleAttached, s->diag.r5Count, s->diag.r2Count,
          s->diag.lastKey, s->diag.pressure, s->diag.pMax, s->diag.bleDtMs];
     } else {
-        [rep appendString:@"Kernel [pen]: unavailable\n"];
+        [rep appendString:SPText(SPReportMissing)];
     }
 
     NSPasteboard *pb = [NSPasteboard generalPasteboard];

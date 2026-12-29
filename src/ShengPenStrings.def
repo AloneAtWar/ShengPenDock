@@ -1,0 +1,275 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Key, English, Simplified Chinese. Included by the C core and AppKit.
+
+SP_STRING(ActionNone, "None", "无")
+SP_STRING(ActionNext, "Next Profile", "切换情景模式（循环）")
+SP_STRING(ActionTarget, "Switch to Profile…", "切换到指定情景模式")
+SP_STRING(ActionDown, "Smooth Scroll Down", "平滑向下滚动")
+SP_STRING(ActionUp, "Smooth Scroll Up", "平滑向上滚动")
+SP_STRING(ActionUndo, "Undo (⌘Z)", "撤销（⌘Z）")
+SP_STRING(ActionRedo, "Redo (⇧⌘Z)", "重做（⇧⌘Z）")
+SP_STRING(ActionArea, "Area Screenshot (⇧⌘4)", "区域截屏（⇧⌘4）")
+SP_STRING(ActionScreen, "Full Screenshot (⇧⌘3)", "全屏截屏（⇧⌘3）")
+SP_STRING(ActionPageDown, "Page Down", "下一页（PageDown）")
+SP_STRING(ActionPageUp, "Page Up", "上一页（PageUp）")
+SP_STRING(ActionRight, "Right Click", "鼠标右键")
+SP_STRING(ActionCopy, "Copy (⌘C)", "复制（⌘C）")
+SP_STRING(ActionPaste, "Paste (⌘V)", "粘贴（⌘V）")
+SP_STRING(ActionSpace, "Space / Play or Pause", "空格 / 播放暂停")
+SP_STRING(ActionEscape, "Escape", "Esc 退出")
+SP_STRING(ActionHold, "Hold to Scroll", "按住触发笔触滚动")
+
+SP_STRING(Button, "Pen Button", "物理按键")
+SP_STRING(ShortPress, "Short Press", "短按动作")
+SP_STRING(LongPress, "Long Press", "长按动作")
+SP_STRING(Lower, "Lower (0x4E)", "下侧键 (0x4E)")
+SP_STRING(Upper, "Upper (0x4B)", "上侧键 (0x4B)")
+SP_STRING(Focus, "Focus (0x6E)", "顶部焦点键 (0x6E)")
+SP_STRING(HoldTime, "Long press", "长按判定时长：")
+SP_STRING(ButtonHint,
+    "With Long Press set to None, scrolling starts immediately (0 ms). For other actions such as switching profiles or taking screenshots, release before the threshold to trigger a short press. Holding longer does nothing.\nAn 80 ms HID check keeps Page Up and Page Down on the magnetic keyboard independent.",
+    "长按动作设为「无」时，连续滚动和按住滚动会在按下时立即响应（0 ms）。切换情景、截屏或撤销等动作须在长按时限内松开才会触发，长按无操作。\n80 ms HID 硬件关联可区分触控笔和小米磁吸键盘的 PageUp / PageDown。")
+
+SP_STRING(ScrollOff, "Off (pass through pen pressure and dragging)", "关闭滚动拦截（原生笔尖压感与拖拽透传）")
+SP_STRING(ScrollHold, "Hold the assigned side button to scroll in any app", "按住指定侧键全局丝滑滚动（零误触）")
+SP_STRING(ScrollSmart,
+    "Smart drag scrolling (skip controls and drawing apps)",
+    "智能触控笔拖拽滚动（类平板：自动放行控件与绘图软件）")
+SP_STRING(Natural, "Natural scrolling", "自然滚动方向（手指 / 平板）")
+SP_STRING(Momentum, "Keep scrolling after lift", "抬笔后惯性滑动")
+SP_STRING(Speed, "Scroll speed", "滚动速度：")
+SP_STRING(Threshold, "Tap threshold", "轻点判定阈值：")
+SP_STRING(Bypass,
+    "Excluded apps (comma-separated bundle IDs)",
+    "创作 / 绘图软件自动放行列表（Bundle ID，逗号分隔）：")
+SP_STRING(ResetList, "Reset List", "恢复默认列表")
+
+SP_STRING(SyncCheck,
+    "Sync kernel settings on activation (~15 ms with passwordless access)",
+    "切入此情景模式时自动同步内核手感参数（~15 ms 免密热切）")
+SP_STRING(Hover,
+    "Move the pointer while hovering (recommended for drawing)",
+    "未触屏悬停时移动指针（hover_move = 0 / 1，绘图模式推荐开启）")
+SP_STRING(LiftDrop, "Lift threshold", "快抬笔电容阈值：")
+SP_STRING(TapSlop, "Tap tolerance", "单点防抖容差：")
+SP_STRING(Pressure, "Pressure (pmax)", "压感满程 (pmax)：")
+SP_STRING(Soft, "Soft (3000)", "轻柔（3000）")
+SP_STRING(Standard, "Standard (4095)", "标准（4095）")
+SP_STRING(Firm, "Firm (6000)", "硬朗（6000）")
+SP_STRING(High, "High range (8191)", "高量程（8191）")
+SP_STRING(Read, "Read Kernel", "读取当前内核")
+SP_STRING(Write, "Apply to Kernel", "立即写入当前内核")
+SP_STRING(KernelHint,
+    "Only four kern.unixnu_pen_* settings are allowed (hover_move 0–1, lift_drop 0–90, tap_slop 0–200, pmax 1024–16383). Background profile switches use sudo -n and never prompt for a password.",
+    "仅白名单校验 4 个 kern.unixnu_pen_* 参数（lift_drop 0..90，tap_slop 0..200，pmax 1024..16383）。后台模式切换仅尝试免密 sudo -n，绝不打断工作流弹窗。")
+
+SP_STRING(WindowTitle, "ShengPenDock Settings — Profiles", "ShengPenDock 偏好设置 — 情景模式")
+SP_STRING(AddHint,
+    "Create a copy of the selected profile (up to 12 profiles).",
+    "基于当前选中情景新增自定义情景模式（最多 12 个）")
+SP_STRING(DeleteHint,
+    "Delete the selected custom profile. Built-in profiles cannot be deleted.",
+    "删除选中的自定义情景模式（内置模式不可删除）")
+SP_STRING(Reset, "Reset", "恢复默认")
+SP_STRING(ResetHint,
+    "Restore the selected built-in profile to its factory settings.",
+    "将选中的内置情景恢复为出厂默认配置")
+SP_STRING(Builtin, "Built-in", "内置情景")
+SP_STRING(Activate, "Activate Profile", "立即启用此情景模式")
+SP_STRING(KeysTab, "Buttons (3×2)", "按键动作 (3×2)")
+SP_STRING(ScrollTab, "Scrolling & Touch", "滚动与触控")
+SP_STRING(KernelTab, "Kernel Settings", "内核手感调参")
+SP_STRING(ShowPercent, "Show battery digits in the menu bar", "菜单栏显示电量数字 (22pt 零占地)")
+SP_STRING(AutoStart, "Open at Login", "开机自动启动")
+SP_STRING(Checking, "Checking Accessibility and Input Monitoring…", "正在检测辅助功能与输入监控状态…")
+SP_STRING(Accessibility, "Accessibility", "辅助功能设置")
+SP_STRING(InputMonitoring, "Input Monitoring", "输入监控设置")
+SP_STRING(Recheck, "Recheck", "重新检测")
+SP_STRING(Active, "✓ Active", "✓ 当前已启用")
+SP_STRING(Off, "Off", "关闭")
+
+SP_STRING(PermissionsHid,
+    "✓ Accessibility · ✓ Input Monitoring · Key isolation active",
+    "✓ 辅助功能已授权 · ✓ 输入监控已授权（按键隔离运行中）")
+SP_STRING(PermissionsRunning,
+    "✓ Accessibility · ✓ Input Monitoring · Engine active",
+    "✓ 辅助功能已授权 · ✓ 输入监控已授权（事件引擎运行中）")
+SP_STRING(PermissionsIdle,
+    "✓ Accessibility · ✓ Input Monitoring · Engine idle",
+    "✓ 辅助功能已授权 · ✓ 输入监控已授权（事件引擎零开销待机）")
+SP_STRING(PermissionsOptional, "✓ Accessibility · Input Monitoring off (optional)", "✓ 辅助功能已授权 · 输入监控未授权（可选）")
+SP_STRING(PermissionsOptionalIdle,
+    "✓ Accessibility · Input Monitoring off · Engine idle",
+    "✓ 辅助功能已授权 · 输入监控未授权（事件引擎零开销待机）")
+SP_STRING(PermissionsNeedAx, "⚠ Enable Accessibility · ✓ Input Monitoring", "⚠ 请授予辅助功能权限 · ✓ 输入监控已授权")
+SP_STRING(PermissionsNeedBoth, "⚠ Enable Accessibility first · Input Monitoring off", "⚠ 请先授予辅助功能权限 · 输入监控未授权")
+SP_STRING(PermissionsHint,
+    "Accessibility enables button mappings and pen scrolling. Drawing Mode skips mouse events.\nOptional Input Monitoring distinguishes pen buttons from the magnetic keyboard by listening only to the 0022:4D80 keyboard interface (Report 2).",
+    "辅助功能：驱动情景按键映射与笔触滚动（绘图模式零鼠标事件拦截）。\n输入监控（可选）：仅被动监听 0022:4D80 键盘接口（Report 2），零延迟隔离磁吸键盘。")
+SP_STRING(BuiltinSuffix, " (built-in)", "（内置）")
+SP_STRING(KernelMissing,
+    "This kernel does not expose kern.unixnu_pen_* settings.",
+    "当前内核未暴露 kern.unixnu_pen_* 接口。")
+SP_STRING(KernelRead,
+    "✓ Read from kernel — hover=%d, lift_drop=%d, tap_slop=%d, pmax=%d",
+    "✓ 已读取内核：hover=%d, lift_drop=%d, tap_slop=%d, pmax=%d")
+
+SP_STRING(Quit, "Quit ShengPenDock", "退出 ShengPenDock")
+SP_STRING(Edit, "Edit", "编辑")
+SP_STRING(Undo, "Undo", "撤销")
+SP_STRING(Redo, "Redo", "重做")
+SP_STRING(Cut, "Cut", "剪切")
+SP_STRING(Copy, "Copy", "拷贝")
+SP_STRING(Paste, "Paste", "粘贴")
+SP_STRING(SelectAll, "Select All", "全选")
+
+SP_STRING(Pen, "Xiaomi Focus Pen (M80p)", "小米焦点触控笔（M80p）")
+SP_STRING(PenReading, "Reading Xiaomi Focus Pen status…", "小米焦点触控笔：读取中…")
+SP_STRING(BatteryReading, "Reading battery source…", "电量来源：读取中…")
+SP_STRING(Profiles, "Profiles", "情景模式")
+SP_STRING(MenuPercent, "Show Battery Digits in Menu Bar", "菜单栏显示电量数字")
+SP_STRING(Notify, "Dock and Low Battery Alerts", "磁吸与低电量提醒")
+SP_STRING(Pair, "Pair or Reconnect", "立即配对 / 重新连接")
+SP_STRING(Settings, "Settings…", "偏好设置…")
+SP_STRING(Diagnostics, "Diagnostics", "诊断信息")
+SP_STRING(HallPending, "Dock sensors — --", "磁吸霍尔：--")
+SP_STRING(ChargePending, "Wireless charging — --", "无线充电：--")
+SP_STRING(BlePending, "Bluetooth HID — --", "蓝牙 HID：--")
+SP_STRING(KernelPending, "Kernel driver — --", "内核驱动：--")
+SP_STRING(CopyReport, "Copy Full Diagnostic Report", "复制完整诊断报告")
+
+SP_STRING(ChargingPercent, "Your Xiaomi Focus Pen is charging at %d%%.", "小米焦点触控笔已吸附充电，当前电量 %d%%。")
+SP_STRING(ChargingBody,
+    "Your Xiaomi Focus Pen is charging on the magnetic dock.",
+    "小米焦点触控笔已吸附至顶部磁吸槽并开始充电。")
+SP_STRING(ChargingTitle, "Pen charging", "触控笔开始充电")
+SP_STRING(MisalignedTitle, "Pen misaligned", "触控笔磁吸未对正")
+SP_STRING(MisalignedBody,
+    "Center the flat side of your Xiaomi Focus Pen on the top magnetic dock.",
+    "请将小米焦点触控笔平面居中贴合平板顶部磁吸槽。")
+SP_STRING(LowBody,
+    "Your Xiaomi Focus Pen has %d%% battery left. Attach it to the top dock to charge.",
+    "小米焦点触控笔电量仅剩 %d%%，请吸附至顶部磁吸槽充电。")
+SP_STRING(LowTitle, "Low pen battery", "触控笔电量偏低")
+SP_STRING(ConnectedTitle, "Pen connected", "触控笔已连接")
+SP_STRING(ConnectedBody,
+    "Your Xiaomi Focus Pen (M80p) is connected via Bluetooth. Pressure and side buttons are ready.",
+    "小米焦点触控笔（M80p）蓝牙已连接，可直接使用压感与侧键。")
+
+SP_STRING(Misaligned,
+    "⚠️ Center the flat side of the pen on the top magnetic dock",
+    "⚠️ 磁吸未对正，请将笔平面居中贴合顶部磁吸槽")
+SP_STRING(ChargingPower,
+    "Xiaomi Focus Pen — %@ (charging · %.2f V / %u mA)",
+    "小米焦点触控笔：%@（磁吸充电中 · %.2fV / %umA）")
+SP_STRING(Charging, "Xiaomi Focus Pen — %@ (charging)", "小米焦点触控笔：%@（磁吸充电中）")
+SP_STRING(DockedPercent, "Xiaomi Focus Pen — %d%% (docked, idle)", "小米焦点触控笔：%d%%（磁吸在槽待机）")
+SP_STRING(Docked, "Xiaomi Focus Pen — docked, idle", "小米焦点触控笔：磁吸在槽待机")
+SP_STRING(UndockedPercent, "Xiaomi Focus Pen — %d%% (undocked)", "小米焦点触控笔：%d%%（离槽）")
+SP_STRING(Undocked, "Xiaomi Focus Pen — connected (undocked)", "小米焦点触控笔：已连接（离槽）")
+SP_STRING(Pairing, "Connecting to Xiaomi Focus Pen…", "正在配对连接小米焦点触控笔…")
+SP_STRING(Disconnected,
+    "Xiaomi Focus Pen — disconnected (dock to charge and pair)",
+    "小米焦点触控笔：未连接（吸附顶部磁吸槽可充电与配对）")
+SP_STRING(Unavailable, "Unavailable", "暂不可用")
+SP_STRING(Dock, "Magnetic dock", "磁吸底座")
+SP_STRING(Bluetooth, "Bluetooth HID", "蓝牙 HID")
+SP_STRING(Cache, "Last reading", "最近缓存")
+SP_STRING(BatteryPower, "Battery source — %@ %d%% · Charging at %u mW", "电量来源：%@ %d%% · 充电功率 %u mW")
+SP_STRING(Battery, "Battery source — %@ %d%%", "电量来源：%@ %d%%")
+SP_STRING(BatteryUnknown, "Battery source unavailable", "电量来源：暂不可用")
+SP_STRING(Connecting, "Connecting…", "正在连接…")
+SP_STRING(PairDisabled, "Pair or Reconnect (turn on Bluetooth first)", "立即配对 / 重新连接（请先开启蓝牙）")
+SP_STRING(Hall,
+    "Dock sensors — Hall3=%u / Hall4=%u / PlaceErr=%u (seq=%u)",
+    "磁吸霍尔：Hall3=%u / Hall4=%u / PlaceErr=%u (seq=%u)")
+SP_STRING(Charge,
+    "Wireless charging — Vout=%u mV / Iout=%u mA / TxState=%u / Dock SOC=%@",
+    "无线充电：Vout=%umV / Iout=%umA / TxState=%u / 底座电量=%@")
+SP_STRING(HallMissing,
+    "Dock sensors — ShengPenState missing (enable touch-pen)",
+    "磁吸霍尔：未发布 ShengPenState（需启用 touch-pen）")
+SP_STRING(ChargeMissing, "Wireless charging unavailable", "无线充电：不可用")
+SP_STRING(Ble,
+    "Bluetooth HID — %@ · MAC %@ · 0022:%04X Battery %@",
+    "蓝牙 HID：%@ · MAC %@ · 0022:%04X 电量 %@")
+SP_STRING(Connected, "Connected", "已连接")
+SP_STRING(NotConnected, "Disconnected", "未连接")
+SP_STRING(Unknown, "Unknown", "未知")
+SP_STRING(Kernel,
+    "Kernel driver — mode=%u · svc=%u · ble=%u/%u · r5=%u / r2=%u / pmax=%u",
+    "内核驱动：mode=%u · svc=%u · ble=%u/%u · r5=%u / r2=%u / pmax=%u")
+SP_STRING(NoKernel, "Kernel driver — no [pen] diagnostics", "内核驱动：未检测到 [pen] 诊断行")
+
+SP_STRING(Writing, "Writing kernel settings (%@)…", "正在写入内核参数（%@）…")
+SP_STRING(Batch, "All settings", "批量")
+SP_STRING(NoChange, "✓ Kernel settings already match this profile.", "✓ 内核参数已与当前情景一致（无需写入）")
+SP_STRING(Synced, "✓ Kernel settings synced (%u).", "✓ 已实时同步 %u 项内核参数")
+SP_STRING(Rejected,
+    "Changes were not applied. Authorization was canceled or the kernel refused the write.",
+    "未应用更改（已取消管理员授权或内核拒绝）")
+SP_STRING(NeedsAccess, "%@ · Kernel sync requires passwordless access", "%@ · 内核参数需免密同步")
+SP_STRING(Switched, "Switched to %@", "已切换至 %@")
+
+SP_STRING(Tablet, "Tablet", "平板模式")
+SP_STRING(Drawing, "Drawing", "绘图模式")
+SP_STRING(Custom, "Custom Profile %u", "自定义情景 %u")
+SP_STRING(Migrated, "Migrated Profile", "已迁移配置")
+SP_STRING(Language, "Language", "语言")
+SP_STRING(AddProfile, "Add Profile", "新增情景模式")
+SP_STRING(DeleteProfile, "Delete Profile", "删除情景模式")
+SP_STRING(ProfileName, "Profile name", "情景名称")
+SP_STRING(ActionLabel, "%@ · %@", "%@ · %@")
+SP_STRING(TargetLabel, "%@ · %@ · Target profile", "%@ · %@ · 目标情景")
+
+SP_STRING(ReportTitle,
+    "=== ShengPenDock v%@ Diagnostic Report ===\n",
+    "=== ShengPenDock v%@ 诊断报告 ===\n")
+SP_STRING(ReportMissing, "Kernel [pen]: unavailable\n", "内核 [pen]：不可用\n")
+
+SP_STRING(ProbeTitle, "Sheng Focus Pen Event Probe", "小米焦点触控笔事件探针")
+SP_STRING(ProbeHint,
+    "Sheng Focus Pen Event Probe — hover, tap, draw, tilt here",
+    "小米焦点触控笔事件探针 — 在此悬停、轻点、绘图或倾斜笔身")
+SP_STRING(ProbeEvent,
+    "%@ (%@) xy=(%.0f,%.0f) pressure=%.3f tilt=(%.2f,%.2f) total=%llu",
+    "%@（%@）坐标=(%.0f,%.0f) 压感=%.3f 倾角=(%.2f,%.2f) 总计=%llu")
+
+SP_STRING(ReportStatus,
+    "Status: %d | DockPresent: %u | BestBattery: %d%% (src=%d) | Power: %u mW\n",
+    "状态：%d | 在槽：%u | 电量：%d%%（来源=%d）| 功率：%u mW\n")
+SP_STRING(ReportBluetooth,
+    "Bluetooth: poweredOn=%u pairing=%u autoPairFails=%u exhausted=%u\n",
+    "蓝牙：已开启=%u 配对中=%u 自动配对失败次数=%u 已停止重试=%u\n")
+SP_STRING(ReportDock,
+    "Dock: found=%u seq=%u valid=0x%x hall3=%u hall4=%u soc=%d txState=%u placeErr=%u vout=%umV iout=%umA err=%u lastRes=%d\n",
+    "磁吸底座：已检测=%u 序号=%u 有效位=0x%x hall3=%u hall4=%u 电量=%d 发射状态=%u 位置错误=%u 电压=%umV 电流=%umA 错误=%u 上次结果=%d\n")
+SP_STRING(ReportHid,
+    "BLE HID: connected=%u vid=0x%04x pid=0x%04x batt=%d transport=\"%s\" product=\"%s\"\n",
+    "蓝牙 HID：已连接=%u vid=0x%04x pid=0x%04x 电量=%d 传输=\"%s\" 产品=\"%s\"\n")
+SP_STRING(ReportProfile,
+    "ActiveProfile: id=%s count=%u axTrusted=%d listenAccess=%d needsTap=%d needsMouseTap=%d running=%d hidObs=%d\n",
+    "当前情景：id=%s 数量=%u 辅助功能=%d 输入监控=%d 需事件监听=%d 需鼠标监听=%d 运行中=%d 已观察到HID=%d\n")
+SP_STRING(ReportConfig,
+    "ProfileConfig: longPressMs=%u scrollMode=%d natural=%u momentum=%u speed=%.1f thresh=%.0f keys=[(s=%d,l=%d),(s=%d,l=%d),(s=%d,l=%d)]\n",
+    "情景配置：长按时长(ms)=%u 滚动模式=%d 自然方向=%u 惯性=%u 速度=%.1f 阈值=%.0f 按键=[(短=%d,长=%d),(短=%d,长=%d),(短=%d,长=%d)]\n")
+SP_STRING(ReportFeel,
+    "KernelFeelTarget: sync=%u hover=%d liftDrop=%d tapSlop=%d pmax=%d\n",
+    "内核手感目标：同步=%u 悬停=%d 抬笔阈值=%d 轻点容差=%d 压感满程=%d\n")
+SP_STRING(ReportKernel,
+    "Kernel [pen]: mode=%u init=%u model=%u cmd=%d svc=%u ev=%u f1d=%u dec=%u rng=%u tip=%u palm=%u ble=%u/%u r5=%u r2=%u key=0x%x p=%u pmax=%u dt=%ums\n",
+    "内核 [pen]：mode=%u init=%u model=%u cmd=%d svc=%u ev=%u f1d=%u dec=%u rng=%u tip=%u palm=%u ble=%u/%u r5=%u r2=%u key=0x%x p=%u pmax=%u dt=%ums\n")
+SP_STRING(ProbeLeftMouseDown, "Left down", "左键按下")
+SP_STRING(ProbeLeftMouseUp, "Left up", "左键松开")
+SP_STRING(ProbeLeftMouseDragged, "Left drag", "左键拖拽")
+SP_STRING(ProbeRightMouseDown, "Right down", "右键按下")
+SP_STRING(ProbeRightMouseUp, "Right up", "右键松开")
+SP_STRING(ProbeRightMouseDragged, "Right drag", "右键拖拽")
+SP_STRING(ProbeOtherMouseDown, "Other button down", "其他按键按下")
+SP_STRING(ProbeOtherMouseUp, "Other button up", "其他按键松开")
+SP_STRING(ProbeOtherMouseDragged, "Other button drag", "其他按键拖拽")
+SP_STRING(ProbeMouseMoved, "Move", "移动")
+SP_STRING(ProbeTabletPoint, "Tablet point", "笔触")
+SP_STRING(ProbeTabletProximity, "Tablet proximity", "靠近感应区")
+SP_STRING(ProbeMouseEvent, "Mouse", "鼠标")
+SP_STRING(ProbeOther, "Other", "其他")

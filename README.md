@@ -1,6 +1,6 @@
 # ShengPenDock
 
-**Clean-room macOS menu-bar companion app (`v1.0.0`) and AppKit event probe for Xiaomi Focus Pen 1st-Gen (`M80p`, VID `0x0022` / PID `0x4D80`) on Xiaomi Pad 6S Pro (`sheng`) running macOS 27.3 (`UniXNU-sheng`).**
+**Clean-room macOS menu-bar companion app and AppKit event probe for Xiaomi Focus Pen 1st-Gen (`M80p`, VID `0x0022` / PID `0x4D80`) on Xiaomi Pad 6S Pro (`sheng`) running macOS 27.3 (`UniXNU-sheng`).**
 
 > **License & Independence**: 100% clean-room `BSD-2-Clause-Patent` with zero GPL code. The `UniXNU-sheng` pure-kernel `IOHIDEventService` stylus driver (`ShengPenHidService`) works completely standalone — `ShengPenDock.app` is strictly optional for magnetic dock monitoring, battery display, profile-based workflows, 3-key short/long press mapping, smooth stylus scrolling, and per-profile kernel feel hot-switching.
 
@@ -22,11 +22,15 @@ Prebuilt macOS arm64 packages (`.dmg` drag-to-Applications installer, `.zip`, `.
    tccutil reset Accessibility com.unixnu.sheng-pen-dock
    ```
 
-## Features (v1.0.0)
+## Language (v1.1)
+
+Open **Settings… → Language** (**偏好设置… → 语言**) and choose **English** or **简体中文**. The change takes effect immediately and is saved across restarts. Until you choose, each launch scans macOS preferred languages in order. The first Chinese entry (including Traditional Chinese) selects Simplified Chinese. The first English entry selects English. If neither matches, English is used. For example, Japanese followed by Chinese selects Simplified Chinese. Upgrading keeps your profiles, custom names and button mappings.
+
+## Features
 
 - **Profile-Centric Workflows (`情景模式`)**: Up to 12 persisted profiles with automatic one-time migration from `v2.2.0`:
-  - **Built-in `平板模式` (`tablet`)**: Smart Touch-Drag continuous scrolling (`10 pt` threshold, `1.2×` speed, natural scroll + momentum, creative-app bypass), Lower = 0 ms continuous Smooth Scroll Down with native momentum coast, Upper = 0 ms continuous Smooth Scroll Up with native momentum coast, Focus = Short press cycle profile / Long press area screenshot (`⌘⇧4`), Kernel Feel auto-sync (`hover_move=0, lift_drop=55, tap_slop=90, pmax=4095`).
-  - **Built-in `绘图模式` (`drawing`)**: Native pressure/tilt passthrough (`scrollMode=OFF`, zero mouse/pointer event tapping for zero frame drop), Lower = Undo (`⌘Z`), Upper = Redo (`⌘⇧Z`), Focus = Short press cycle profile / Long press area screenshot (`⌘⇧4`), Kernel Feel auto-sync (`hover_move=1, lift_drop=55, tap_slop=40, pmax=4095`).
+  - **Built-in Tablet (`tablet`)**: Smart Touch-Drag continuous scrolling (`10 pt` threshold, `1.2×` speed, natural scroll + momentum, creative-app bypass), Lower = 0 ms continuous Smooth Scroll Down with native momentum coast, Upper = 0 ms continuous Smooth Scroll Up with native momentum coast, Focus = Short press cycle profile / Long press area screenshot (`⌘⇧4`), Kernel Feel auto-sync (`hover_move=0, lift_drop=55, tap_slop=90, pmax=4095`).
+  - **Built-in Drawing (`drawing`)**: Native pressure/tilt passthrough (`scrollMode=OFF`, zero mouse/pointer event tapping for zero frame drop), Lower = Undo (`⌘Z`), Upper = Redo (`⌘⇧Z`), Focus = Short press cycle profile / Long press area screenshot (`⌘⇧4`), Kernel Feel auto-sync (`hover_move=1, lift_drop=55, tap_slop=40, pmax=4095`).
   - **Custom Profiles**: Clone, rename, delete (with safe fallback to `tablet`), and one-click factory reset for built-in profiles.
 - **Unified 3-Button Short + Long Press Engine (6 Action Slots)**: Independent Short Press and Long Press actions on Lower (`0x4E`), Upper (`0x4B`), and Focus (`0x6E`) with per-profile threshold (`300–800 ms`, default `420 ms`). Continuous hold actions (`SCROLL_DOWN` / `SCROLL_UP` / `HOLD_SCROLL`) with Long Press set to `无 (NONE)` fire at **0 ms** on KeyDown; discrete actions (Profile Switch, Screenshot, Undo, etc.) cleanly distinguish short press (`< longPressMs`) vs long press (`>= longPressMs`) and do nothing when held with Long Press set to `无 (NONE)`. Strict `80 ms` Keyboard-only HID correlation (`UsagePage = 0x07` / Report 2) ensures the Xiaomi Magnetic Keyboard's `PageUp`/`PageDown` keys are never hijacked.
 - **Zero-Frame-Drop Dynamic `CGEventTap`**: Automatically tailors the `CGEventTap` mask per active profile — in Drawing Mode (or any profile with `scrollMode=OFF` and no `HOLD_SCROLL`), taps **only** keyboard events (`KeyDown`/`KeyUp`) with zero pointer/drag/proximity interception, and stops the tap completely when all actions are unbound.
@@ -70,7 +74,7 @@ c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_sheng_pen_dock.cpp -o /tmp/t
 /tmp/test_sheng_pen_dock
 
 # Pure C11 header check (-Wpedantic)
-printf '#include "ShengPenDockCore.h"\n#include "ShengPenSettingsCore.h"\nint main(void){return 0;}\n' \
+printf '#include "ShengPenDockCore.h"\n#include "ShengPenSettingsCore.h"\n#include "ShengPenLocalization.h"\nint main(void){return 0;}\n' \
   | cc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -I src -x c - -lm -o /tmp/c11_check
 /tmp/c11_check
 ```
@@ -82,7 +86,7 @@ On macOS (arm64, Xcode Command Line Tools installed):
 ```sh
 bash scripts/build-macos.sh dist
 # Or specify an explicit release version:
-bash scripts/build-macos.sh dist 1.0.0
+bash scripts/build-macos.sh dist 1.1.0
 ```
 
 ## License

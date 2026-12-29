@@ -13,6 +13,7 @@
 #import <signal.h>
 #import <stdio.h>
 #import <string.h>
+#import "ShengPenAppLanguage.h"
 
 typedef struct {
     uint64_t total;
@@ -64,8 +65,40 @@ static const char *subtypeName(NSEventSubtype st) {
     }
 }
 
+// Keep the event stream tokens stable for scripts. Only the on-screen
+// event descriptions follow the UI language.
+static NSString *eventTypeTitle(NSEventType t) {
+    switch (t) {
+        case NSEventTypeLeftMouseDown:     return SPText(SPProbeLeftMouseDown);
+        case NSEventTypeLeftMouseUp:       return SPText(SPProbeLeftMouseUp);
+        case NSEventTypeLeftMouseDragged:  return SPText(SPProbeLeftMouseDragged);
+        case NSEventTypeRightMouseDown:    return SPText(SPProbeRightMouseDown);
+        case NSEventTypeRightMouseUp:      return SPText(SPProbeRightMouseUp);
+        case NSEventTypeRightMouseDragged: return SPText(SPProbeRightMouseDragged);
+        case NSEventTypeOtherMouseDown:    return SPText(SPProbeOtherMouseDown);
+        case NSEventTypeOtherMouseUp:      return SPText(SPProbeOtherMouseUp);
+        case NSEventTypeOtherMouseDragged: return SPText(SPProbeOtherMouseDragged);
+        case NSEventTypeMouseMoved:        return SPText(SPProbeMouseMoved);
+        case NSEventTypeTabletPoint:       return SPText(SPProbeTabletPoint);
+        case NSEventTypeTabletProximity:   return SPText(SPProbeTabletProximity);
+        default:                           return SPText(SPProbeOther);
+    }
+}
+
+static NSString *subtypeTitle(NSEventSubtype st) {
+    switch (st) {
+        case NSEventSubtypeMouseEvent:     return SPText(SPProbeMouseEvent);
+        case NSEventSubtypeTabletPoint:    return SPText(SPProbeTabletPoint);
+        case NSEventSubtypeTabletProximity:return SPText(SPProbeTabletProximity);
+        default:                           return SPText(SPProbeOther);
+    }
+}
+
 @interface PenProbeView : NSView
-@property (nonatomic, copy) NSString *hudText;
+@property (nonatomic, assign) NSEventType lastType;
+@property (nonatomic, assign) NSEventSubtype lastSubtype;
+@property (nonatomic, assign) float lastPressure;
+@property (nonatomic, assign) NSPoint lastTilt;
 @property (nonatomic, assign) NSPoint lastPt;
 @property (nonatomic, assign) BOOL hasLastPt;
 @end
@@ -97,7 +130,13 @@ static const char *subtypeName(NSEventSubtype st) {
         [[NSBezierPath bezierPathWithOvalInRect:dot] fill];
     }
 
-    NSString *text = self.hudText ?: @"Sheng Focus Pen Event Probe — hover, tap, draw, tilt here";
+    NSString *text = SPText(SPProbeHint);
+    if (self.hasLastPt) {
+        text = [NSString stringWithFormat:SPText(SPProbeEvent),
+                eventTypeTitle(self.lastType), subtypeTitle(self.lastSubtype),
+                self.lastPt.x, self.lastPt.y, self.lastPressure,
+                self.lastTilt.x, self.lastTilt.y, (unsigned long long)gStats.total];
+    }
     NSDictionary *attrs = @{
         NSFontAttributeName: [NSFont monospacedSystemFontOfSize:14 weight:NSFontWeightMedium],
         NSForegroundColorAttributeName: [NSColor whiteColor]
@@ -169,9 +208,10 @@ static const char *subtypeName(NSEventSubtype st) {
     if (self.probeView) {
         self.probeView.lastPt = loc;
         self.probeView.hasLastPt = YES;
-        self.probeView.hudText = [NSString stringWithFormat:@"%s (%s) xy=(%.0f,%.0f) p=%.3f tilt=(%.2f,%.2f) total=%llu",
-                                  eventTypeName(type), subtypeName(st), loc.x, loc.y,
-                                  pressure, tilt.x, tilt.y, (unsigned long long)gStats.total];
+        self.probeView.lastType = type;
+        self.probeView.lastSubtype = st;
+        self.probeView.lastPressure = pressure;
+        self.probeView.lastTilt = tilt;
         [self.probeView setNeedsDisplay:YES];
     }
 }
@@ -194,8 +234,29 @@ static const char *subtypeName(NSEventSubtype st) {
     [NSApp terminate:nil];
 }
 
+- (void)languageChanged:(NSNotification *)notification {
+    NSString *tag = notification.object;
+    if (![tag isKindOfClass:[NSString class]] ||
+        (![tag isEqualToString:@"en"] && ![tag isEqualToString:@"zh-Hans"])) return;
+    gLanguage = SPResolveLanguage(tag, nil);
+    self.window.title = SPText(SPProbeTitle);
+    [self.probeView setNeedsDisplay:YES];
+}
+
+- (void)applicationWillTerminate:(NSNotification *)notification {
+    (void)notification;
+    [[NSDistributedNotificationCenter defaultCenter] removeObserver:self name:kLanguageChanged object:nil];
+}
+
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     (void)notification;
+    NSUserDefaults *dock = [[NSUserDefaults alloc] initWithSuiteName:@"com.unixnu.sheng-pen-dock"];
+    gLanguage = SPReadLanguage(dock);
+    [[NSDistributedNotificationCenter defaultCenter] addObserver:self
+                                                       selector:@selector(languageChanged:)
+                                                           name:kLanguageChanged
+                                                         object:nil
+                                             suspensionBehavior:NSNotificationSuspensionBehaviorDeliverImmediately];
     NSRect frame = NSMakeRect(120, 120, 1000, 680);
     self.window = [[NSWindow alloc] initWithContentRect:frame
                                               styleMask:(NSWindowStyleMaskTitled |
@@ -203,7 +264,7 @@ static const char *subtypeName(NSEventSubtype st) {
                                                          NSWindowStyleMaskResizable)
                                                 backing:NSBackingStoreBuffered
                                                   defer:NO];
-    self.window.title = @"Sheng Focus Pen Event Probe";
+    self.window.title = SPText(SPProbeTitle);
     self.window.acceptsMouseMovedEvents = YES;
 
     self.probeView = [[PenProbeView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, frame.size.height)];

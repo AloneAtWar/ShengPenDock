@@ -87,6 +87,7 @@ jobs:
           cat > /tmp/c11_check.c <<'EOF'
           #include "ShengPenDockCore.h"
           #include "ShengPenSettingsCore.h"
+          #include "ShengPenLocalization.h"
           int main(void) { return 0; }
           EOF
           xcrun --sdk macosx clang -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic \

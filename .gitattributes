@@ -4,3 +4,4 @@
 *.m text eol=lf
 *.cpp text eol=lf
 *.md text eol=lf
+*.def text eol=lf

@@ -1,6 +1,6 @@
 # ShengPenDock
 
-**适用于运行 macOS 27.3（`UniXNU-sheng`）的小米平板 6S Pro（`sheng`）与小米焦点触控笔一代（`M80p`，VID `0x0022` / PID `0x4D80`）的净室 macOS 菜单栏伴侣应用（`v1.0.0`）与 AppKit 事件探针。**
+**适用于运行 macOS 27.3（`UniXNU-sheng`）的小米平板 6S Pro（`sheng`）与小米焦点触控笔一代（`M80p`，VID `0x0022` / PID `0x4D80`）的净室 macOS 菜单栏伴侣应用与 AppKit 事件探针。**
 
 > **协议与独立性说明**：本项目为 100% 净室实现的 `BSD-2-Clause-Patent` 开源代码，不含任何 GPL 代码。`UniXNU-sheng` 中的纯内核 `IOHIDEventService` 触控笔驱动（`ShengPenHidService`）完全可独立工作；`ShengPenDock.app` 仅作为可选伴侣应用，提供磁吸充电底座状态、电量显示、情景模式工作流、三键独立短按/长按映射、平滑触控笔滚动与内核手感参数热同步。
 
@@ -22,7 +22,11 @@
    tccutil reset Accessibility com.unixnu.sheng-pen-dock
    ```
 
-## 核心功能（v1.0.0）
+## 界面语言（v1.1）
+
+在 **偏好设置… → 语言**（**Settings… → Language**）选择 **简体中文** 或 **English**，立即生效，重启后保留。手动选择前，应用每次启动时按顺序检查 macOS 的首选语言，遇到中文（含繁体）即使用简体中文，遇到英文即使用英文。若均未匹配，则使用英文。例如，日语之后是中文时，界面显示简体中文。升级会保留已有情景、自定义名称和按键映射。
+
+## 核心功能
 
 - **一等「情景模式 (Profiles)」产品架构**：最多支持 12 个持久化情景模式，并支持从 `v2.2.0` 旧配置自动一次性无损迁移：
   - **内置「平板模式」（`tablet`）**：智能笔触拖拽滚动（`10 pt` 轻点阈值、`1.2×` 速度、自然滚动 + 惯性、创作软件自动放行），下侧键 = 0 ms 按住连续平滑下滚（松手原生惯性滑行），上侧键 = 0 ms 按住连续平滑上滚（松手原生惯性滑行），焦点键 = 短按循环切换情景 / 长按区域截屏（`⌘⇧4`），切入自动同步内核参数（`hover_move=0, lift_drop=55, tap_slop=90, pmax=4095`）。
@@ -70,7 +74,7 @@ c++ -std=c++20 -O2 -Wall -Wextra -Werror tests/test_sheng_pen_dock.cpp -o /tmp/t
 /tmp/test_sheng_pen_dock
 
 # 纯 C11 头文件严格校验（-Wpedantic）
-printf '#include "ShengPenDockCore.h"\n#include "ShengPenSettingsCore.h"\nint main(void){return 0;}\n' \
+printf '#include "ShengPenDockCore.h"\n#include "ShengPenSettingsCore.h"\n#include "ShengPenLocalization.h"\nint main(void){return 0;}\n' \
   | cc -std=c11 -O2 -Wall -Wextra -Werror -Wpedantic -I src -x c - -lm -o /tmp/c11_check
 /tmp/c11_check
 ```
@@ -82,7 +86,7 @@ printf '#include "ShengPenDockCore.h"\n#include "ShengPenSettingsCore.h"\nint ma
 ```sh
 bash scripts/build-macos.sh dist
 # 或显式指定发布版本号：
-bash scripts/build-macos.sh dist 1.0.0
+bash scripts/build-macos.sh dist 1.1.0
 ```
 
 ## 开源协议

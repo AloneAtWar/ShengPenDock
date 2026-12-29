@@ -6,7 +6,7 @@
 # CLI binaries, and SHA256SUMS.txt.
 set -euo pipefail
 
-DEFAULT_VERSION="1.0.0"
+DEFAULT_VERSION="1.1.0"
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_DIR_ARG="${1:-$REPO_ROOT/dist}"
@@ -49,6 +49,13 @@ xcrun --sdk macosx clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
 "$TEST_BIN"
 rm -f "$TEST_BIN"
 
+echo "=== Checking language persistence in an isolated macOS defaults suite ==="
+xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O2 \
+    -Wall -Wextra -Werror -fobjc-arc -framework Foundation \
+    "$TESTS_DIR/test_language_defaults.m" -o "$OUT_DIR/test_language_defaults"
+"$OUT_DIR/test_language_defaults"
+rm -f "$OUT_DIR/test_language_defaults"
+
 echo "=== 1. Compiling ShengPenDock v${VER} (arm64, -Wall -Wextra -Werror -fobjc-arc) ==="
 xcrun --sdk macosx clang -arch arm64 -mmacosx-version-min=15.0 -O2 \
     -Wall -Wextra -Werror -fobjc-arc \
@@ -72,7 +79,12 @@ cat > "$OUT_DIR/ShengPenDock.app/Contents/Info.plist" <<PLIST
 <plist version="1.0">
 <dict>
     <key>CFBundleDevelopmentRegion</key>
-    <string>zh_CN</string>
+    <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hans</string>
+    </array>
     <key>CFBundleDisplayName</key>
     <string>ShengPenDock</string>
     <key>CFBundleExecutable</key>
@@ -108,6 +120,11 @@ cat > "$OUT_DIR/PenEventProbe.app/Contents/Info.plist" <<'PLIST'
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleLocalizations</key>
+    <array>
+        <string>en</string>
+        <string>zh-Hans</string>
+    </array>
     <key>CFBundleDisplayName</key>
     <string>PenEventProbe</string>
     <key>CFBundleExecutable</key>
@@ -131,6 +148,13 @@ cat > "$OUT_DIR/PenEventProbe.app/Contents/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
+# macOS owns the Bluetooth privacy prompt and selects its bundle language.
+RESOURCES="$OUT_DIR/ShengPenDock.app/Contents/Resources"
+mkdir -p "$RESOURCES/en.lproj" "$RESOURCES/zh-Hans.lproj"
+printf '%s\n' '"NSBluetoothAlwaysUsageDescription" = "ShengPenDock uses Bluetooth Low Energy to pair and monitor the Xiaomi Focus Pen (M80p).";' > "$RESOURCES/en.lproj/InfoPlist.strings"
+printf '%s\n' '"NSBluetoothAlwaysUsageDescription" = "ShengPenDock 通过低功耗蓝牙配对并监测小米焦点触控笔（M80p）。";' > "$RESOURCES/zh-Hans.lproj/InfoPlist.strings"
+plutil -lint "$RESOURCES/en.lproj/InfoPlist.strings" "$RESOURCES/zh-Hans.lproj/InfoPlist.strings"
 
 echo "=== 4. Validating plists, checking zero IOBluetooth linkage & ad-hoc signing ==="
 plutil -lint "$OUT_DIR/ShengPenDock.app/Contents/Info.plist"

@@ -13,9 +13,10 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 #include "../src/ShengPenDockCore.h"
-#include "../src/ShengPenSettingsCore.h"
+#include "../src/ShengPenLocalization.h"
 
 static ShengPenDockSnapshot makeBaseSnap(uint64_t nowMs) {
     ShengPenDockSnapshot s;
@@ -1145,7 +1146,7 @@ static void test_v3_h1_utf8_truncation_safety() {
     assert(isValidUtf8(store.profiles[idx].name));
 
     // Trailing spaces + overlong Chinese string
-    char padded[128];
+    char padded[2 + 64 + 63 + 2 + 1];
     snprintf(padded, sizeof(padded), "  %s%s  ", zh64, zh63);
     assert(sheng_pen_store_rename(&store, cid, padded) == 1);
     assert(strlen(store.profiles[idx].name) <= 63u && strlen(store.profiles[idx].name) > 0u);
@@ -1957,7 +1958,162 @@ static void test_v100_deferred_tap_reconfig_and_hold_scroll_unbind() {
     printf("[PASS] test_v100_deferred_tap_reconfig_and_hold_scroll_unbind\n");
 }
 
+static void test_language_resolution() {
+    struct Case {
+        const char *tags[3];
+        ShengPenLanguage expected;
+    };
+    const Case cases[] = {
+        {{"zh-Hans-CN"}, SPSimplifiedChinese}, {{"zh-Hant-TW"}, SPSimplifiedChinese},
+        {{"zh-CN"}, SPSimplifiedChinese}, {{"zh"}, SPSimplifiedChinese},
+        {{"zh_CN"}, SPSimplifiedChinese}, {{"ZH_hAnt_HK"}, SPSimplifiedChinese},
+        {{"en-US", "zh"}, SPEnglish}, {{"en-GB", "zh"}, SPEnglish},
+        {{"En_gb", "zh"}, SPEnglish}, {{"ja-JP"}, SPEnglish},
+        {{"ja-JP", "zh-Hans-CN"}, SPSimplifiedChinese},
+        {{"ja-JP", "zh-Hans-CN", "en-US"}, SPSimplifiedChinese},
+        {{"fr-FR", "en-GB", "zh-CN"}, SPEnglish}, {{"fr-FR"}, SPEnglish},
+        {{"", nullptr, "Zh"}, SPSimplifiedChinese}, {{"z", "zhx", "en"}, SPEnglish},
+        {{"eng", "zh"}, SPSimplifiedChinese}, {{nullptr}, SPEnglish}
+    };
+    for (const Case &c : cases) {
+        assert(sheng_pen_resolve_language(nullptr, c.tags, 3) == c.expected);
+    }
+    const char *zh[] = {"zh"};
+    assert(sheng_pen_resolve_language(nullptr, zh, 0) == SPEnglish);
+    assert(sheng_pen_resolve_language(nullptr, nullptr, 0) == SPEnglish);
+    assert(sheng_pen_resolve_language(nullptr, nullptr, 5) == SPEnglish);
+    printf("[PASS] test_language_resolution\n");
+}
+
+static void test_language_preference_round_trip() {
+    const char *zh[] = {"zh-Hans"};
+    const char *en[] = {"en"};
+    assert(sheng_pen_resolve_language(nullptr, zh, 1) == SPSimplifiedChinese);
+    // Model a restart using only the string stored in the separate defaults key.
+    std::string saved = sheng_pen_language_tag(SPEnglish);
+    assert(saved == "en" && sheng_pen_resolve_language(saved.c_str(), zh, 1) == SPEnglish);
+    saved = sheng_pen_language_tag(SPSimplifiedChinese);
+    assert(saved == "zh-Hans" && sheng_pen_resolve_language(saved.c_str(), en, 1) == SPSimplifiedChinese);
+    for (const char *bad : {"", "en-US", "EN", "zh-Hant", "zh", "zh-Hans ", "unknown", "\xff"}) {
+        assert(sheng_pen_resolve_language(bad, zh, 1) == SPSimplifiedChinese);
+        assert(sheng_pen_resolve_language(bad, en, 1) == SPEnglish);
+        assert(sheng_pen_resolve_language(bad, nullptr, 0) == SPEnglish);
+    }
+    printf("[PASS] test_language_preference_round_trip\n");
+}
+
+static void test_language_upgrade_v100() {
+    const char *json = R"({
+        "version":3,"activeProfileId":"custom_7","profiles":[
+          {"id":"tablet","name":"平板模式","longPressMs":510,"scrollSpeed":2.4},
+          {"id":"drawing","name":"绘图模式","bypassBundles":"example.art"},
+          {"id":"custom_7","name":"Art 🖊","scrollMode":1,"naturalScroll":false,
+           "momentumEnabled":false,"dragThresholdPx":17,
+           "keys":[{"slot":1,"shortAction":2,"shortTargetProfileId":"drawing","longAction":7},
+                   {"slot":2,"shortAction":12,"longAction":2,"longTargetProfileId":"tablet"},
+                   {"slot":3,"shortAction":1,"longAction":11}],
+           "kernelFeel":{"syncEnabled":false,"hoverMove":1,"liftDrop":36,"tapSlop":82,"pmax":6000}}
+        ]})";
+    ShengPenProfileStore store;
+    assert(sheng_pen_store_parse_v3_json(json, &store));
+    unsigned char before[sizeof(store)];
+    memcpy(before, &store, sizeof(store));
+    const char *system[] = {"zh-Hant"};
+    for (const char *saved : {static_cast<const char *>(nullptr), "en", "zh-Hans", "bad"}) {
+        auto lang = sheng_pen_resolve_language(saved, system, 1);
+        assert(lang == (saved && strcmp(saved, "en") == 0 ? SPEnglish : SPSimplifiedChinese));
+        assert(store.count == 3 && store.version == 3 && strcmp(store.activeProfileId, "custom_7") == 0);
+        assert(strcmp(sheng_pen_display_name(&store.profiles[0], lang), lang == SPEnglish ? "Tablet" : "平板模式") == 0);
+        assert(store.profiles[0].longPressMs == 510 && store.profiles[0].scrollSpeed == 2.4);
+        assert(strcmp(store.profiles[1].bypassBundles, "example.art") == 0);
+        const auto *p = sheng_pen_store_active_profile(&store);
+        assert(p && strcmp(sheng_pen_display_name(p, lang), "Art 🖊") == 0);
+        assert(p->scrollMode == SHENG_PEN_SCROLL_HOLD_BUTTON && !p->naturalScroll && !p->momentumEnabled);
+        assert(p->dragThresholdPx == 17);
+        assert(p->keys[1].shortAction == SHENG_ACT_SWITCH_PROFILE_TARGET && p->keys[1].longAction == SHENG_ACT_SCREENSHOT);
+        assert(strcmp(p->keys[1].shortTargetProfileId, "drawing") == 0);
+        assert(p->keys[2].shortAction == SHENG_ACT_COPY && p->keys[2].longAction == SHENG_ACT_SWITCH_PROFILE_TARGET);
+        assert(strcmp(p->keys[2].longTargetProfileId, "tablet") == 0);
+        assert(p->keys[3].shortAction == SHENG_ACT_SWITCH_PROFILE_NEXT && p->keys[3].longAction == SHENG_ACT_RIGHT_CLICK);
+        const auto &kf = p->kernelFeel;
+        assert(!kf.syncEnabled && kf.hoverMove && kf.liftDrop == 36 && kf.tapSlop == 82 && kf.pmax == 6000);
+        assert(memcmp(&store, before, sizeof(store)) == 0);
+    }
+    printf("[PASS] test_language_upgrade_v100\n");
+}
+
+static void test_localized_profile_names() {
+    ShengPenProfileStore store;
+    sheng_pen_store_init_default(&store);
+    auto &tablet = store.profiles[0];
+    auto &drawing = store.profiles[1];
+    for (const char *name : {"平板模式", "Tablet", "Tablet Mode", ""}) {
+        sheng_pen_copy_str(tablet.name, sizeof(tablet.name), name);
+        assert(strcmp(sheng_pen_display_name(&tablet, SPEnglish), "Tablet") == 0);
+        assert(strcmp(sheng_pen_display_name(&tablet, SPSimplifiedChinese), "平板模式") == 0);
+    }
+    for (const char *name : {"绘图模式", "Drawing", "Drawing Mode", ""}) {
+        sheng_pen_copy_str(drawing.name, sizeof(drawing.name), name);
+        assert(strcmp(sheng_pen_display_name(&drawing, SPEnglish), "Drawing") == 0);
+        assert(strcmp(sheng_pen_display_name(&drawing, SPSimplifiedChinese), "绘图模式") == 0);
+    }
+    sheng_pen_copy_str(tablet.name, sizeof(tablet.name), "Art 100% %@");
+    sheng_pen_copy_str(drawing.name, sizeof(drawing.name), "Tablet");
+    assert(sheng_pen_store_add_custom(&store, "tablet", "平板模式", nullptr, 0) == 2);
+    assert(sheng_pen_store_add_custom(&store, "drawing", "Drawing", nullptr, 0) == 3);
+    for (auto lang : {SPEnglish, SPSimplifiedChinese}) {
+        assert(strcmp(sheng_pen_display_name(&tablet, lang), "Art 100% %@") == 0);
+        assert(strcmp(sheng_pen_display_name(&drawing, lang), "Tablet") == 0);
+        assert(strcmp(sheng_pen_display_name(&store.profiles[2], lang), "平板模式") == 0);
+        assert(strcmp(sheng_pen_display_name(&store.profiles[3], lang), "Drawing") == 0);
+    }
+    printf("[PASS] test_localized_profile_names\n");
+}
+
+// Match complete tokens in order, including width, precision, length and %%.
+// Reject unrecognized conversions even when both translations have the same typo.
+static std::string format_signature(const char *s) {
+    std::string result;
+    while ((s = strchr(s, '%')) != nullptr) {
+        const char *start = s++;
+        if (*s != '%') {
+            s += strspn(s, "-+ #0");
+            s += strspn(s, "0123456789");
+            if (*s == '.') {
+                ++s;
+                s += strspn(s, "0123456789");
+            }
+            if (strncmp(s, "ll", 2) == 0 || strncmp(s, "hh", 2) == 0) s += 2;
+            else if (*s && strchr("hljztL", *s)) ++s;
+            assert(*s && strchr("@diuoxXfFeEgGaAcs", *s));
+        }
+        result.append(start, ++s);
+    }
+    return result;
+}
+
+static void test_localization_catalog() {
+    assert(format_signature("%s %d %@ %.1f %llu %%") == "%s%d%@%.1f%llu%%");
+    int formatted = 0;
+    for (int i = 0; i < SPStringCount; ++i) {
+        auto key = static_cast<ShengPenString>(i);
+        const char *en = sheng_pen_text(key, SPEnglish);
+        const char *zh = sheng_pen_text(key, SPSimplifiedChinese);
+        assert(en && *en && isValidUtf8(en));
+        assert(zh && *zh && isValidUtf8(zh));
+        auto signature = format_signature(en);
+        assert(signature == format_signature(zh));
+        if (!signature.empty()) ++formatted;
+    }
+    printf("[PASS] test_localization_catalog (%d bilingual keys, %d format pairs)\n", SPStringCount, formatted);
+}
+
 int main() {
+    test_language_resolution();
+    test_language_preference_round_trip();
+    test_language_upgrade_v100();
+    test_localized_profile_names();
+    test_localization_catalog();
     test_mac_codec();
     test_kernel_diag_parser();
     test_active_low_hall_hardware_states();
@@ -1985,6 +2141,6 @@ int main() {
     test_v100_discrete_vs_continuous_long_none_behavior();
     test_v100_legacy_json_tolerance_and_dynamic_mouse_tap();
     test_v100_deferred_tap_reconfig_and_hold_scroll_unbind();
-    printf("ALL SHENG PEN DOCK + SETTINGS CORE v1.0.0 TESTS PASSED (27/27)\n");
+    printf("ALL SHENG PEN DOCK + SETTINGS CORE TESTS PASSED (32/32)\n");
     return 0;
 }
